@@ -30,7 +30,7 @@ if (isReleaseTaskRequested && !hasReleaseKeystore) {
 
 android {
     namespace = "com.qareeblak.app"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
