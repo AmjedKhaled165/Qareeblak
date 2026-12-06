@@ -1,12 +1,11 @@
 # Docs for the Azure Web Apps Deploy action: https://github.com/Azure/webapps-deploy
 # More GitHub Actions for Azure: https://github.com/Azure/actions
 
-name: Build and deploy Node.js app to Azure Web App - Qareeblak
+name: Build and deploy Node.js app to Azure Web App - Qareeblak (Archived)
 
+# Archived: Azure subscription is disabled; deployments now run via deploy-backend.yml / deploy-frontend.yml (GHCR + Coolify).
+# Can still be triggered manually from the GitHub Actions UI if needed.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 jobs:
