@@ -37,7 +37,8 @@ export default function CompletePhonePage() {
 
         const hasPhone = Boolean(String(currentUser.phone || "").trim());
         if (hasPhone) {
-            const redirectTarget = localStorage.getItem("qareeblak_post_phone_redirect") || "/";
+            const rawRedirect = localStorage.getItem("qareeblak_post_phone_redirect") || "/";
+            const redirectTarget = /^\/(?!\/)/.test(rawRedirect) ? rawRedirect : "/";
             localStorage.removeItem("qareeblak_phone_required");
             localStorage.removeItem("qareeblak_post_phone_redirect");
             router.replace(redirectTarget);
@@ -64,7 +65,8 @@ export default function CompletePhonePage() {
             }
 
             localStorage.removeItem("qareeblak_phone_required");
-            const redirectTarget = localStorage.getItem("qareeblak_post_phone_redirect") || "/";
+            const rawRedirect = localStorage.getItem("qareeblak_post_phone_redirect") || "/";
+            const redirectTarget = /^\/(?!\/)/.test(rawRedirect) ? rawRedirect : "/";
             localStorage.removeItem("qareeblak_post_phone_redirect");
 
             toast("تم حفظ رقم الهاتف بنجاح", "success");

@@ -157,6 +157,20 @@ router.post('/', async (req, res, next) => {
             return next(new AppError('بيانات الإشعار غير مكتملة', 400));
         }
 
+        const callerRole = String(req.user?.user_type || req.user?.role || '').toLowerCase();
+        const allowedSenderRoles = [
+            'admin',
+            'owner',
+            'provider',
+            'partner_owner',
+            'partner_supervisor',
+            'partner_courier',
+            'courier'
+        ];
+        if (!allowedSenderRoles.includes(callerRole) && String(userId) !== String(req.user?.id)) {
+            return next(new AppError('غير مصرح لك بإرسال إشعارات لمستخدم آخر', 403));
+        }
+
         const io = req.app.get('io');
         const notification = await createNotification(userId, message, type, relatedId || null, io);
 
@@ -173,9 +187,9 @@ router.post('/', async (req, res, next) => {
 // ==========================================
 // Helper: Create a notification (used internally by other routes)
 // ==========================================
-async function createNotification(userId, message, type, referenceId = null, io = null) {
+async function createNotification(userId, message, type, referenceId = null, io = null, customTitle = null) {
     try {
-        const title = 'إشعار جديد'; // Title is defaulted for backward compatibility
+        const title = customTitle || 'إشعار جديد'; // Title is defaulted for backward compatibility
         const cols = await getNotificationsColumns();
         
         const typeCol = pickFirstExisting(cols, ['type', 'notification_type']);
@@ -198,8 +212,12 @@ async function createNotification(userId, message, type, referenceId = null, io 
         if (refCol) push(refCol, referenceId);
         if (readCol) push(readCol, false);
 
+        const returningCols = ['id', 'user_id', 'title', 'message', typeCol, refCol, readCol, 'created_at']
+            .filter((col, idx, arr) => col && cols.has(col) && arr.indexOf(col) === idx);
+        const returningClause = returningCols.length > 0 ? returningCols.join(', ') : 'id, user_id';
+
         const result = await db.query(
-            `INSERT INTO notifications (${insertCols.join(', ')}) VALUES (${values.join(', ')}) RETURNING *`,
+            `INSERT INTO notifications (${insertCols.join(', ')}) VALUES (${values.join(', ')}) RETURNING ${returningClause}`,
             params
         );
 
@@ -213,10 +231,12 @@ async function createNotification(userId, message, type, referenceId = null, io 
             is_read: readCol ? raw[readCol] : false
         };
 
-        // Emit real-time notification via Socket.io
+        // Emit real-time notification only to the target user's room (prevents global broadcast privacy leak)
         if (io) {
-            io.emit('new-notification', {
+            const { encodeEntityId } = require('../utils/obfuscate');
+            io.to(`user-${userId}`).emit('new-notification', {
                 userId: String(userId),
+                encodedUserId: encodeEntityId('user', userId),
                 notification
             });
         }
@@ -233,6 +253,25 @@ async function createNotification(userId, message, type, referenceId = null, io 
             }
         } catch (pushErr) {
             console.error('[WebPush] Error sending push from createNotification:', pushErr);
+        }
+
+        // ── Send Mobile FCM Push Notification (Non-blocking) ─────────────
+        try {
+            const fcmService = require('../services/fcm.service');
+            if (fcmService.isConfigured()) {
+                fcmService.sendToUser(userId, {
+                    title: notification.title,
+                    body: notification.message,
+                    data: {
+                        type: String(notification.type || 'info'),
+                        referenceId: notification.reference_id != null ? String(notification.reference_id) : '',
+                    }
+                }).catch((fcmErr) => {
+                    console.error('[FCM] Async push error:', fcmErr);
+                });
+            }
+        } catch (fcmErr) {
+            console.error('[FCM] Error triggering push from createNotification:', fcmErr);
         }
 
         return notification;

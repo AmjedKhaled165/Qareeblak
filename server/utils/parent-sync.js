@@ -1,6 +1,7 @@
 const pool = require('../db');
 const { createNotification } = require('../routes/notifications');
 const logger = require('./logger');
+const { encodeEntityId } = require('./obfuscate');
 
 let parentOrdersColumnsCache = null;
 let bookingsColumnsCache = null;
@@ -165,6 +166,9 @@ async function syncParentOrderStatus(parentId, io) {
         // Debug Log requested by user
         logger.info(`[ParentSync] Order ID: ${parentId} Required: ${total_required} Current Prepared: ${countReady}`);
 
+        const activeBookingWithDelivery = activeRows.find(r => r.halan_order_id);
+        const currentDeliveryStatus = activeBookingWithDelivery ? String(activeBookingWithDelivery.delivery_status || '').toLowerCase().trim() : null;
+
         // 4. Compute global status
         // Business rule:
         // - confirmed starts as soon as ANY provider accepts
@@ -182,9 +186,6 @@ async function syncParentOrderStatus(parentId, io) {
         }
 
         let autoAssignTarget = null;
-
-        const activeBookingWithDelivery = activeRows.find(r => r.halan_order_id);
-        const currentDeliveryStatus = activeBookingWithDelivery ? String(activeBookingWithDelivery.delivery_status || '').toLowerCase().trim() : null;
 
         // Update Global Status if different from Parent OR Delivery Order
         if (newGlobalStatus !== currentParentStatus || (currentDeliveryStatus && newGlobalStatus !== currentDeliveryStatus)) {
@@ -217,18 +218,29 @@ async function syncParentOrderStatus(parentId, io) {
                 // Emit comprehensive real-time events so all dashboards update
                 const normalizedOrderId = Number(activeBookingWithDelivery?.halan_order_id || 0);
                 if (normalizedOrderId) {
+                    const encodedOrderId = encodeEntityId('order', normalizedOrderId);
                     io.emit('order-updated', {
                         orderId: normalizedOrderId,
+                        encodedOrderId,
                         updates: { status: newGlobalStatus },
                         status: newGlobalStatus
                     });
-                    io.emit('order-status-changed', { orderId: normalizedOrderId, status: newGlobalStatus });
+                    io.emit('order-status-changed', {
+                        orderId: normalizedOrderId,
+                        encodedOrderId,
+                        status: newGlobalStatus
+                    });
                     io.emit('booking-updated', {
                         halanOrderId: normalizedOrderId,
+                        encodedOrderId,
                         status: newGlobalStatus
                     });
                 }
-                io.emit('order-status-changed', { orderId: `P${parentId}`, status: newGlobalStatus });
+                io.emit('order-status-changed', {
+                    orderId: `P${parentId}`,
+                    encodedOrderId: encodeEntityId('parent_order', parentId),
+                    status: newGlobalStatus
+                });
             }
 
             // 🔔 HIGH-PRIORITY NOTIFICATION: All sub-orders are ready!

@@ -63,7 +63,7 @@ const validate = (schema, target = 'body') => (req, res, next) => {
         req[target] = schema.parse(req[target]);
         next();
     } catch (error) {
-        return res.status(400).json({ success: false, error: 'بيانات غير صالحة', details: error.errors });
+        return res.status(400).json({ success: false, error: 'بيانات غير صالحة', details: error.issues || error.errors || [] });
     }
 };
 

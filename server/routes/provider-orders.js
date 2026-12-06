@@ -5,6 +5,7 @@ const catchAsync = require('../utils/catchAsync');
 const logger = require('../utils/logger');
 const { verifyToken, isProviderOrAdmin } = require('../middleware/auth');
 const { createNotification } = require('./notifications');
+const { encodeEntityId } = require('../utils/obfuscate');
 
 // ======================================================
 // Provider-Initiated Orders
@@ -130,10 +131,14 @@ router.post('/', isProviderOrAdmin, catchAsync(async (req, res) => {
     // Emit Socket.io events to notify Owner/Supervisor in real-time
     if (io) {
         try {
-            // Broadcast to all connected partners (owner, supervisors, couriers)
-            io.emit('new_booking', {
+            const encodedProviderId = encodeEntityId('provider', provider.id);
+            const encodedBookingId = encodeEntityId('booking', bookingId);
+            const encodedOrderId = deliveryOrderId ? encodeEntityId('order', deliveryOrderId) : undefined;
+            const newBookingPayload = {
                 id: bookingId,
+                encodedBookingId,
                 providerId: provider.id,
+                encodedProviderId,
                 providerName: provider.name,
                 serviceName: serviceTitle,
                 price: totalPrice,
@@ -141,27 +146,21 @@ router.post('/', isProviderOrAdmin, catchAsync(async (req, res) => {
                 status: 'confirmed',
                 source: 'provider_initiated',
                 deliveryOrderId,
+                encodedOrderId,
                 createdAt: new Date().toISOString()
-            });
+            };
+
+            // Broadcast to all connected partners (owner, supervisors, couriers)
+            io.emit('new_booking', newBookingPayload);
 
             // Also emit to provider's own room for instant UI update
-            io.to(`provider-${provider.id}`).emit('new_booking', {
-                id: bookingId,
-                providerId: provider.id,
-                providerName: provider.name,
-                serviceName: serviceTitle,
-                price: totalPrice,
-                items: mappedItems,
-                status: 'confirmed',
-                source: 'provider_initiated',
-                deliveryOrderId,
-                createdAt: new Date().toISOString()
-            });
+            io.to(`provider-${provider.id}`).emit('new_booking', newBookingPayload);
 
             // Emit order-updated for delivery order tracking
             if (deliveryOrderId) {
                 io.emit('order-updated', {
                     orderId: deliveryOrderId,
+                    encodedOrderId,
                     status: 'pending',
                     updates: { status: 'pending' }
                 });
@@ -205,7 +204,8 @@ router.post('/', isProviderOrAdmin, catchAsync(async (req, res) => {
  *   ready = تم التجهيز (maps to booking 'completed')
  */
 router.patch('/:id/status', isProviderOrAdmin, catchAsync(async (req, res) => {
-    const bookingId = req.params.id;
+    const { decodeEntityId } = require('../utils/obfuscate');
+    const bookingId = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
     const userId = req.user.id;
     const io = req.app.get('io');
     const { status } = req.body;
@@ -225,6 +225,15 @@ router.patch('/:id/status', isProviderOrAdmin, catchAsync(async (req, res) => {
     }
 
     const booking = bookingResult.rows[0];
+
+    const isPrivileged = ['admin', 'owner', 'partner_owner', 'partner_supervisor'].includes(req.user.user_type);
+    if (!isPrivileged) {
+        const provRes = await db.query('SELECT id FROM providers WHERE user_id = $1 LIMIT 1', [userId]);
+        const ownedProviderId = provRes.rows[0]?.id;
+        if (!ownedProviderId || String(ownedProviderId) !== String(booking.provider_id)) {
+            return res.status(403).json({ success: false, error: 'غير مصرح لك بتعديل هذا الطلب' });
+        }
+    }
 
     // Map provider-friendly status to internal status
     let newBookingStatus;
@@ -264,11 +273,19 @@ router.patch('/:id/status', isProviderOrAdmin, catchAsync(async (req, res) => {
     // Emit Socket.io events for real-time sync
     if (io) {
         try {
+            const encodedProviderId = encodeEntityId('provider', booking.provider_id);
+            const encodedBookingId = encodeEntityId('booking', bookingId);
+            const encodedOrderId = booking.halan_order_id ? encodeEntityId('order', booking.halan_order_id) : undefined;
+
             // Broadcast to everyone about the status change
             io.emit('booking-updated', {
                 id: Number(bookingId),
                 bookingId: Number(bookingId),
+                encodedBookingId,
+                providerId: booking.provider_id,
+                encodedProviderId,
                 halanOrderId: booking.halan_order_id,
+                encodedOrderId,
                 status: newBookingStatus,
                 providerStatus: status,
                 providerName: booking.provider_name,
@@ -278,7 +295,11 @@ router.patch('/:id/status', isProviderOrAdmin, catchAsync(async (req, res) => {
 
             io.emit('order-status-changed', {
                 orderId: booking.halan_order_id || bookingId,
+                encodedOrderId: encodedOrderId || encodedBookingId,
                 bookingId: Number(bookingId),
+                encodedBookingId,
+                providerId: booking.provider_id,
+                encodedProviderId,
                 status: newDeliveryStatus,
                 providerStatus: status,
                 statusMessage
@@ -288,6 +309,9 @@ router.patch('/:id/status', isProviderOrAdmin, catchAsync(async (req, res) => {
             io.to(`provider-${booking.provider_id}`).emit('booking-updated', {
                 id: Number(bookingId),
                 bookingId: Number(bookingId),
+                encodedBookingId,
+                providerId: booking.provider_id,
+                encodedProviderId,
                 status: newBookingStatus,
                 providerStatus: status,
                 statusMessage
@@ -296,6 +320,7 @@ router.patch('/:id/status', isProviderOrAdmin, catchAsync(async (req, res) => {
             if (booking.halan_order_id) {
                 io.emit('order-updated', {
                     orderId: booking.halan_order_id,
+                    encodedOrderId,
                     status: newDeliveryStatus,
                     updates: { status: newDeliveryStatus }
                 });
@@ -337,7 +362,8 @@ router.patch('/:id/status', isProviderOrAdmin, catchAsync(async (req, res) => {
  * Body: { items: [{ name, price, quantity }] }
  */
 router.put('/:id', isProviderOrAdmin, catchAsync(async (req, res) => {
-    const bookingId = req.params.id;
+    const { decodeEntityId } = require('../utils/obfuscate');
+    const bookingId = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
     const userId = req.user.id;
     const io = req.app.get('io');
     const { items, customerPhone, deliveryAddress } = req.body;
@@ -370,6 +396,15 @@ router.put('/:id', isProviderOrAdmin, catchAsync(async (req, res) => {
     }
 
     const booking = bookingResult.rows[0];
+
+    const isPrivileged = ['admin', 'owner', 'partner_owner', 'partner_supervisor'].includes(req.user.user_type);
+    if (!isPrivileged) {
+        const provRes = await db.query('SELECT id FROM providers WHERE user_id = $1 LIMIT 1', [userId]);
+        const ownedProviderId = provRes.rows[0]?.id;
+        if (!ownedProviderId || String(ownedProviderId) !== String(booking.provider_id)) {
+            return res.status(403).json({ success: false, error: 'غير مصرح لك بتعديل هذا الطلب' });
+        }
+    }
 
     // Restrict editing if courier has started delivery or order is completed/canceled
     const restrictedStatuses = ['delivering', 'delivered', 'completed', 'canceled', 'cancelled'];
@@ -430,10 +465,17 @@ router.put('/:id', isProviderOrAdmin, catchAsync(async (req, res) => {
 
     // Emit Socket.io events for real-time sync
     if (io) {
+        const encodedProviderId = encodeEntityId('provider', booking.provider_id);
+        const encodedBookingId = encodeEntityId('booking', bookingId);
+        const encodedOrderId = booking.halan_order_id ? encodeEntityId('order', booking.halan_order_id) : undefined;
         const enrichedBooking = {
             id: Number(bookingId),
             bookingId: Number(bookingId),
+            encodedBookingId,
+            providerId: booking.provider_id,
+            encodedProviderId,
             halanOrderId: booking.halan_order_id,
+            encodedOrderId,
             price: totalPrice,
             service_name: serviceTitle,
             items: mappedItems,
@@ -446,6 +488,7 @@ router.put('/:id', isProviderOrAdmin, catchAsync(async (req, res) => {
         if (booking.halan_order_id) {
             io.emit('order-updated', {
                 orderId: booking.halan_order_id,
+                encodedOrderId,
                 updates: { items: mappedItems }
             });
         }

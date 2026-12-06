@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const providerController = require('../controllers/provider.controller');
-const { validate, addReviewSchema } = require('../validations/provider.validation');
+const { validate, addReviewSchema, updateProviderProfileSchema, updateProviderStatusSchema } = require('../validations/provider.validation');
 const { verifyToken, isProviderOrAdmin, isAdmin } = require('../middleware/auth');
 const { authLimiter } = require('../middleware/security');
 
@@ -16,8 +16,8 @@ router.post('/:id/reviews', authLimiter, verifyToken, validate(addReviewSchema),
 
 // Provider/Admin Protected Routes
 router.use(verifyToken);
-router.put('/profile', isProviderOrAdmin, providerController.updateProfile);
-router.put('/status', isProviderOrAdmin, providerController.updateStatus);
+router.put('/profile', isProviderOrAdmin, validate(updateProviderProfileSchema), providerController.updateProfile);
+router.put('/status', isProviderOrAdmin, validate(updateProviderStatusSchema), providerController.updateStatus);
 
 // Admin-only Routes
 router.delete('/:id', isAdmin, providerController.deleteProvider);

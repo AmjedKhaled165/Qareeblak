@@ -9,9 +9,20 @@ const logger = require('./logger');
  * This is how large scale apps maintain 99.9% uptime.
  */
 class BaseRepository {
-    constructor(tableName, cachePrefix) {
+    constructor(tableName, cachePrefix, allowedColumns = ['id']) {
+        if (!/^[a-z_][a-z0-9_]*$/.test(String(tableName || ''))) {
+            throw new Error(`Invalid repository table name: ${tableName}`);
+        }
+        const safeCols = (Array.isArray(allowedColumns) && allowedColumns.length > 0 ? allowedColumns : ['id'])
+            .map((col) => {
+                if (!/^[a-z_][a-z0-9_]*$/.test(String(col || ''))) {
+                    throw new Error(`Invalid repository column name: ${col}`);
+                }
+                return col;
+            });
         this.tableName = tableName;
         this.cachePrefix = cachePrefix;
+        this.allowedColumns = safeCols;
     }
 
     /**
@@ -27,16 +38,24 @@ class BaseRepository {
     /**
      * Find by ID with Cache-Aside pattern
      */
-    async findById(id, ttl = 600) {
+    async findById(id, ttl = 600, selectColumns = this.allowedColumns) {
         const cacheKey = `${this.cachePrefix}:${id}`;
 
         // 1. Try Cache
         const cached = await getCache(cacheKey);
         if (cached) return cached;
 
+        const cols = (Array.isArray(selectColumns) && selectColumns.length > 0 ? selectColumns : this.allowedColumns)
+            .map((col) => {
+                if (!/^[a-z_][a-z0-9_]*$/.test(String(col || ''))) {
+                    throw new Error(`Invalid repository column name: ${col}`);
+                }
+                return col;
+            });
+
         // 2. Try Database with Resilience
         const rows = await this.executeGuarded('findById',
-            `SELECT * FROM ${this.tableName} WHERE id = $1`, [id]
+            `SELECT ${cols.join(', ')} FROM ${this.tableName} WHERE id = $1`, [id]
         );
 
         if (rows.length > 0) {

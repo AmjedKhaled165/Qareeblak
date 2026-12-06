@@ -9,24 +9,60 @@ const { publicLimiter, securityHeaders, xssSanitizer } = require('./security');
 const { httpRequestDurationMicroseconds, httpRequestsTotal } = require('../utils/metrics');
 
 /**
+ * Resolve allowed CORS origins consistently for both Express and Socket.io.
+ * Localhost origins are disabled by default in production unless explicitly opted in.
+ */
+function getAllowedCorsOrigins() {
+    const productionOrigins = process.env.CORS_ORIGINS
+        ? process.env.CORS_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
+        : ['https://qareeblak.com', 'https://www.qareeblak.com'];
+    const localOrigins = [
+        'http://localhost:3000',
+        'http://127.0.0.1:3000',
+        'http://localhost:3001',
+        'http://127.0.0.1:3001',
+    ];
+    const isProd = process.env.NODE_ENV === 'production';
+    const includeLocal = isProd
+        ? process.env.ALLOW_LOCALHOST_CORS === 'true'
+        : process.env.ALLOW_LOCALHOST_CORS !== 'false';
+
+    return Array.from(new Set([
+        ...productionOrigins,
+        ...(includeLocal ? localOrigins : []),
+    ]));
+}
+
+/**
  * Configure all app middleware
  * @param {Express} app - Express application instance
  * @param {Object} express - Express module
  */
 module.exports = function configureMiddleware(app, express) {
+    app.disable('x-powered-by');
+
+    // Enforce HTTPS when sitting behind reverse proxy in production
+    app.use((req, res, next) => {
+        if (
+            process.env.NODE_ENV === 'production' &&
+            process.env.ENFORCE_HTTPS !== 'false' &&
+            req.headers['x-forwarded-proto'] === 'http' &&
+            !req.originalUrl.startsWith('/api/health')
+        ) {
+            const host = req.headers.host;
+            if (req.method === 'GET' || req.method === 'HEAD') {
+                return res.redirect(301, `https://${host}${req.originalUrl}`);
+            }
+            return res.status(426).json({ success: false, error: 'HTTPS connection required' });
+        }
+        next();
+    });
+
     // 🛡️ Strict Security Headers (CSP, HSTS, etc.)
     app.use(securityHeaders);
 
     // CORS configuration (Strict) - Production origins from env or defaults
-    const productionOrigins = process.env.CORS_ORIGINS
-        ? process.env.CORS_ORIGINS.split(',').map(o => o.trim())
-        : ['https://qareeblak.com', 'https://www.qareeblak.com'];
-    const localOrigins = ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:3001', 'http://127.0.0.1:3001'];
-    const allowLocalhostInProd = process.env.ALLOW_LOCALHOST_CORS !== 'false';
-    const allowedOrigins = new Set([
-        ...productionOrigins,
-        ...(allowLocalhostInProd ? localOrigins : [])
-    ]);
+    const allowedOrigins = new Set(getAllowedCorsOrigins());
 
     const corsOptions = {
         origin: (origin, callback) => {
@@ -79,9 +115,14 @@ module.exports = function configureMiddleware(app, express) {
         threshold: 1024,
     }));
 
-    // Body parsing (Strict limit against Memory Exhaustion/DoS)
+    // Body parsing (Strict limit against Memory Exhaustion/DoS; keep rawBody for webhook HMAC)
     app.use(cookieParser());
-    app.use(express.json({ limit: '10mb' }));
+    app.use(express.json({
+        limit: '10mb',
+        verify: (req, _res, buf) => {
+            req.rawBody = buf;
+        }
+    }));
     app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
     // Data Sanitization against XSS
@@ -125,6 +166,16 @@ module.exports = function configureMiddleware(app, express) {
         next();
     });
 
-    // Static files
-    app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
+    // Static files — hardened against dotfile/MIME-sniffing/XSS execution
+    app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads'), {
+        dotfiles: 'deny',
+        etag: true,
+        maxAge: '7d',
+        setHeaders: (res) => {
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; sandbox");
+        }
+    }));
 };
+
+module.exports.getAllowedCorsOrigins = getAllowedCorsOrigins;

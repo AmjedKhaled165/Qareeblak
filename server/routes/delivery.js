@@ -4,7 +4,25 @@ const { z } = require('zod');
 const catchAsync = require('../utils/catchAsync');
 const db = require('../db');
 const logger = require('../utils/logger');
-const { globalLimiter, checkoutLimiter } = require('../middleware/security');
+const { checkoutLimiter } = require('../middleware/security');
+
+let columnsEnsuredPromise = null;
+async function ensureExtraServiceColumnsOnce() {
+    if (String(process.env.SKIP_RUNTIME_DDL || '').toLowerCase() === 'true') {
+        return;
+    }
+    if (!columnsEnsuredPromise) {
+        columnsEnsuredPromise = Promise.all([
+            db.query(`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS order_type VARCHAR(50) DEFAULT 'extra_service'`),
+            db.query(`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT 'qareeblak_web'`),
+            db.query(`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS items JSONB`),
+        ]).catch((err) => {
+            columnsEnsuredPromise = null;
+            logger.warn(`[ExtraService] DDL ensure warning: ${err.message}`);
+        });
+    }
+    return columnsEnsuredPromise;
+}
 
 // ======================================================
 // PUBLIC: Customer-Facing Extra Service Order Submission
@@ -14,25 +32,25 @@ const { globalLimiter, checkoutLimiter } = require('../middleware/security');
 // ======================================================
 
 const extraServiceSchema = z.object({
-    customer_name: z.string().min(1, 'اسم العميل مطلوب'),
+    customer_name: z.string().min(1, 'اسم العميل مطلوب').max(100),
     customer_phone: z.string().min(10, 'رقم الهاتف غير صحيح').max(20),
-    delivery_address: z.string().min(3, 'عنوان التوصيل مطلوب'),
-    pickup_address: z.string().optional().default('موقع قريبلك - أسيوط الجديدة'),
-    order_type: z.string().optional().default('extra_service'),
-    source: z.string().optional().default('qareeblak_web'),
-    delivery_fee: z.coerce.number().nonnegative().optional().default(20),
-    notes: z.string().optional().nullable(),
+    delivery_address: z.string().min(3, 'عنوان التوصيل مطلوب').max(300),
+    pickup_address: z.string().max(300).optional().default('موقع قريبلك - أسيوط الجديدة'),
+    order_type: z.enum(['extra_service']).optional().default('extra_service'),
+    source: z.enum(['qareeblak_web', 'qareeblak_app', 'qareeblak_mobile']).optional().default('qareeblak_web'),
+    delivery_fee: z.coerce.number().nonnegative().max(10000).optional().default(20),
+    notes: z.string().max(1000).optional().nullable(),
     items: z.array(z.object({
-        name_ar: z.string().min(1, 'اسم الخدمة مطلوب'),
-        quantity: z.coerce.number().int().positive().default(1),
-        unit_price: z.coerce.number().nonnegative().default(0),
-        total_price: z.coerce.number().nonnegative().default(0),
-        notes: z.string().optional().nullable(),
+        name_ar: z.string().min(1, 'اسم الخدمة مطلوب').max(150),
+        quantity: z.coerce.number().int().min(1).max(20).default(1),
+        unit_price: z.coerce.number().nonnegative().max(50000).default(0),
+        total_price: z.coerce.number().nonnegative().max(100000).default(0),
+        notes: z.string().max(500).optional().nullable(),
         extra_service_type: z.enum(['utility', 'ride', 'parcel']).optional(),
         utility_type: z.enum(['electricity', 'water', 'gas']).optional().nullable(),
         amount_specified: z.boolean().optional().default(false),
-        charge_amount: z.coerce.number().nonnegative().optional().nullable(),
-    })).min(1, 'يجب تحديد خدمة واحدة على الأقل'),
+        charge_amount: z.coerce.number().nonnegative().max(50000).optional().nullable(),
+    })).min(1, 'يجب تحديد خدمة واحدة على الأقل').max(20),
 });
 
 const validate = (schema) => (req, res, next) => {
@@ -51,7 +69,7 @@ const validate = (schema) => (req, res, next) => {
  * Public endpoint for customers to submit extra service requests.
  * Saves to bookings table with order_type = 'extra_service'.
  */
-router.post(['/orders', '/'], checkoutLimiter, globalLimiter, validate(extraServiceSchema), catchAsync(async (req, res) => {
+router.post(['/orders', '/'], checkoutLimiter, validate(extraServiceSchema), catchAsync(async (req, res) => {
     const {
         customer_name,
         customer_phone,
@@ -66,29 +84,34 @@ router.post(['/orders', '/'], checkoutLimiter, globalLimiter, validate(extraServ
 
     const io = req.app.get('io');
 
-    // Map items to the booking items format
-    const mappedItems = items.map(item => ({
-        name: item.name_ar,
-        name_ar: item.name_ar,
-        quantity: item.quantity || 1,
-        unit_price: item.unit_price || 0,
-        total_price: item.total_price || 0,
-        notes: item.notes || undefined,
-        extra_service_type: item.extra_service_type,
-        utility_type: item.utility_type,
-        amount_specified: item.amount_specified,
-        charge_amount: item.charge_amount,
-    }));
+    // Compute authoritative server-side prices instead of trusting client totals
+    const mappedItems = items.map(item => {
+        const qty = Number(item.quantity) || 1;
+        const charge = item.amount_specified && Number(item.charge_amount) > 0
+            ? Number(item.charge_amount)
+            : 0;
+        const authoritativeTotal = charge * qty;
+        return {
+            name: item.name_ar,
+            name_ar: item.name_ar,
+            quantity: qty,
+            unit_price: charge,
+            total_price: authoritativeTotal,
+            notes: item.notes || undefined,
+            extra_service_type: item.extra_service_type,
+            utility_type: item.utility_type,
+            amount_specified: item.amount_specified,
+            charge_amount: item.charge_amount,
+        };
+    });
 
-    const totalPrice = items.reduce((sum, i) => sum + (Number(i.total_price) || 0), 0) + Number(delivery_fee || 0);
+    const authoritativeMinFee = Number(process.env.EXTRA_SERVICE_DELIVERY_FEE || 20);
+    const effectiveDeliveryFee = Math.max(authoritativeMinFee, Number(delivery_fee || 0));
+    const totalPrice = mappedItems.reduce((sum, i) => sum + i.total_price, 0) + effectiveDeliveryFee;
     const serviceTitle = items[0]?.name_ar || 'خدمة إضافية';
 
-    // Ensure columns exist on bookings table
-    try {
-        await db.query(`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS order_type VARCHAR(50) DEFAULT 'extra_service'`);
-        await db.query(`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT 'qareeblak_web'`);
-        await db.query(`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS items JSONB`);
-    } catch (_) { /* ignore if column exists */ }
+    // Ensure columns exist once per server lifecycle (avoids DDL lock contention on every request)
+    await ensureExtraServiceColumnsOnce();
 
     // Insert into bookings table as an extra_service order
     const result = await db.query(

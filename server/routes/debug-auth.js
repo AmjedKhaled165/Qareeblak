@@ -50,7 +50,7 @@ router.post('/verify-halan-user', async (req, res) => {
         console.error('[Debug] Error verifying user:', error);
         res.status(500).json({
             success: false,
-            error: error.message
+            error: 'Failed to verify user'
         });
     }
 });
@@ -95,12 +95,18 @@ router.get('/halan-users-count', async (req, res) => {
         console.error('[Debug] Error getting user counts:', error);
         res.status(500).json({
             success: false,
-            error: error.message
+            error: 'Failed to load user counts'
         });
     }
 });
 
 router.get('/run-migration', async (req, res) => {
+    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_DESTRUCTIVE_MIGRATION !== 'true') {
+        return res.status(403).json({
+            success: false,
+            error: 'Destructive migration endpoint is disabled unless ALLOW_DESTRUCTIVE_MIGRATION=true in non-production'
+        });
+    }
     try {
         await db.query(`DROP TABLE IF EXISTS chat_messages CASCADE`);
         await db.query(`DROP TABLE IF EXISTS consultations CASCADE`);
@@ -132,7 +138,8 @@ router.get('/run-migration', async (req, res) => {
 
         res.json({ success: true, message: 'Tables created!' });
     } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
+        console.error('[Debug] Migration failed:', e);
+        res.status(500).json({ success: false, error: 'Migration execution failed' });
     }
 });
 

@@ -7,10 +7,20 @@ const logger = pino({
     // Do not log PII (Personally Identifiable Information) or Passwords
     redact: [
         'req.headers.authorization',
+        'req.headers.cookie',
+        'req.headers["x-csrf-token"]',
+        'res.headers["set-cookie"]',
         'req.body.password',
         'req.body.oldPassword',
         'req.body.newPassword',
+        'req.body.confirmPassword',
+        'req.body.refreshToken',
+        'req.body.token',
+        'req.body.firebaseIdToken',
+        'req.body.otp',
         'res.body.token',
+        'res.body.accessToken',
+        'res.body.refreshToken',
         'password'
     ],
     // Time formatting for readability and ISO parsing

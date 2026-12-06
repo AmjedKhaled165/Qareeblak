@@ -57,19 +57,12 @@ connectRedis().then(async (redisAvailable) => {
 });
 
 const app = express();
-// Trust first proxy (Coolify / reverse proxy) for correct IP/protocol handling
-app.set('trust proxy', 1);
+// Trust configured proxy hops (Coolify / Cloudflare) for accurate client IP & HTTPS proto
+const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 1);
+app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1);
 const server = http.createServer(app);
 const PORT = process.env.PORT || 5000;
-const productionCorsOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(',').map(o => o.trim())
-    : ['https://qareeblak.com', 'https://www.qareeblak.com'];
-const localhostCorsOrigins = ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:3001', 'http://127.0.0.1:3001'];
-const allowLocalhostInProd = process.env.ALLOW_LOCALHOST_CORS !== 'false';
-const socketAllowedOrigins = [
-    ...productionCorsOrigins,
-    ...(allowLocalhostInProd ? localhostCorsOrigins : [])
-];
+const socketAllowedOrigins = configureMiddleware.getAllowedCorsOrigins();
 
 // Sentry Integration (v10 API)
 let Sentry = null;
@@ -197,8 +190,7 @@ app.use('/api', (req, res, next) => {
         '/delivery',
         '/delivery/orders', // Public customer-facing extra service order submission
         '/extra-services',
-        '/halan/orders',
-        '/provider-orders',
+        '/whatsapp/webhook',
     ];
     if (excludedPaths.some(path => req.path.startsWith(path))) {
         return next();
@@ -225,12 +217,11 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/wheel', wheelRoutes);
 app.use('/api/provider-orders', providerOrdersRoutes);
 app.use('/api/push', pushRoutes);
-// Only load debug routes in development mode to prevent data exposure
-if (process.env.NODE_ENV !== 'production') {
+// Only load debug routes when explicitly enabled in development
+if (process.env.NODE_ENV === 'development' && process.env.ENABLE_DEBUG_ROUTES === 'true') {
     app.use('/api/debug', debugAuthRoutes);
 } else {
-    // Explicitly handle it to avoid 404 confusion for developers in prod
-    app.get('/api/debug/*', (req, res) => res.status(403).json({ error: 'Debug endpoints disabled in production' }));
+    app.use('/api/debug', (req, res) => res.status(404).json({ error: 'Not Found' }));
 }
 
 // 📊 Prometheus Metrics Scraper Endpoint (Protected — localhost scraper only)

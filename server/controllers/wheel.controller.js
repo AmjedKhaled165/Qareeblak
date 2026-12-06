@@ -1,6 +1,8 @@
 const wheelService = require('../services/wheel.service');
 const catchAsync = require('../utils/catchAsync');
 const logger = require('../utils/logger');
+const AppError = require('../utils/appError');
+const { parseStrictEntityId } = require('../utils/validation');
 
 /**
  * GET /api/wheel/prizes
@@ -56,7 +58,9 @@ exports.createPrize = catchAsync(async (req, res) => {
  * Admin — update prize
  */
 exports.updatePrize = catchAsync(async (req, res) => {
-    const prize = await wheelService.updatePrize(req.params.id, req.body);
+    const prizeId = parseStrictEntityId(req.params.id);
+    if (!prizeId) throw new AppError('معرّف الجائزة غير صالح', 400);
+    const prize = await wheelService.updatePrize(prizeId, req.body);
     res.json(prize);
 });
 
@@ -65,6 +69,8 @@ exports.updatePrize = catchAsync(async (req, res) => {
  * Admin — delete prize
  */
 exports.deletePrize = catchAsync(async (req, res) => {
-    await wheelService.deletePrize(req.params.id);
+    const prizeId = parseStrictEntityId(req.params.id);
+    if (!prizeId) throw new AppError('معرّف الجائزة غير صالح', 400);
+    await wheelService.deletePrize(prizeId);
     res.json({ success: true });
 });

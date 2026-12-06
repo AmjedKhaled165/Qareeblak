@@ -5,7 +5,7 @@ const { generateTrackingCode } = require('../utils/generate-tracking-code');
 const { syncParentOrderStatus } = require('../utils/parent-sync');
 const { createNotification } = require('../routes/notifications');
 const { performAutoAssign } = require('../utils/driver-assignment');
-const { maintenanceQueue } = require('../utils/queues');
+const queues = require('../utils/queues');
 const db = require('../db');
 
 const { client: redisClient } = require('../utils/redis');
@@ -62,12 +62,19 @@ class BookingService {
             if (userPrizeId) {
                 const prize = await bookingRepo.getUnusedUserPrize(userPrizeId, userId, client);
                 if (!prize) throw new AppError('الجائزة مستخدمة بالفعل أو منتهية الصلاحية', 400);
+                if (prize.min_order_amount && totalPrice < Number(prize.min_order_amount)) {
+                    throw new AppError(`الحد الأدنى للطلب لاستخدام هذه الجائزة هو ${prize.min_order_amount} ج.م`, 400);
+                }
                 validatedPrizeId = prize.id;
                 prizeProviderId = prize.provider_id || null; // null = global, ID = provider-specific
 
-                if (prize.prize_type === 'free_delivery') {
+                const prizeType = String(prize.prize_type || '').toLowerCase();
+                if (prizeType === 'free_delivery') {
                     // Free delivery is handled separately — not a product discount
                     isFreeDelivery = true;
+                } else if (['hard_luck', 'no_prize', 'none', ''].includes(prizeType)) {
+                    // Non-monetary / luck outcomes grant zero discount
+                    totalDiscount += 0;
                 } else {
                     // Calculate the correct discount base (provider-scoped or global)
                     let discountBase = totalPrice;
@@ -82,11 +89,17 @@ class BookingService {
                             .reduce((sum, item) => sum + (item.price * item.quantity), 0);
                     }
 
-                    if (prize.prize_type === 'discount_percent') {
-                        totalDiscount += Math.round(discountBase * (prize.prize_value / 100) * 100) / 100;
-                    } else {
-                        // discount_flat: cap at the discount base to prevent over-discounting
-                        totalDiscount += Math.min(prize.prize_value, discountBase);
+                    const prizeValue = Number(prize.prize_value || 0);
+                    if (!Number.isFinite(prizeValue) || prizeValue < 0) {
+                        throw new AppError('قيمة الجائزة غير صالحة', 400);
+                    }
+
+                    if (prizeType === 'discount_percent') {
+                        const pct = Math.min(100, prizeValue);
+                        totalDiscount += Math.round(discountBase * (pct / 100) * 100) / 100;
+                    } else if (['discount_flat', 'discount', 'free_service', 'money'].includes(prizeType)) {
+                        // Monetary / flat discount capped at the discount base
+                        totalDiscount += Math.min(prizeValue, discountBase);
                     }
                 }
             }
@@ -134,7 +147,7 @@ class BookingService {
                         }
                     } else {
                         // Global prize or promo code: distribute proportionally with proper rounding
-                        pDiscount = Math.round((pSubtotal / totalPrice) * totalDiscount * 100) / 100;
+                        pDiscount = totalPrice > 0 ? Math.round((pSubtotal / totalPrice) * totalDiscount * 100) / 100 : 0;
                     }
                 }
 
@@ -299,8 +312,9 @@ class BookingService {
 
         // [ELITE SCALE] Offload side-effects to background worker
         // This ensures the API response is lightning fast (< 100ms)
-        if (maintenanceQueue) {
-            maintenanceQueue.add('booking-side-effects', {
+        const mq = queues.maintenanceQueue;
+        if (mq) {
+            mq.add('booking-side-effects', {
                 bookingId: id,
                 status,
                 oldStatus: currentBooking.status,

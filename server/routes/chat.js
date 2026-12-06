@@ -6,10 +6,11 @@ const router = express.Router();
 const { verifyToken } = require('../middleware/auth');
 const upload = require('../config/multer');
 const { optimizeBuffer, uploadToAzureBlob, uploadToCloudinary } = require('../middleware/upload');
-const { globalLimiter, chatLimiter } = require('../middleware/security');
+const { chatLimiter } = require('../middleware/security');
 
 // Controllers
 const chatController = require('../controllers/chat.controller');
+const chatService = require('../services/chat.service');
 
 // Validations
 const {
@@ -21,9 +22,8 @@ const {
     validate
 } = require('../validations/chat.validation');
 
-// All routes require Auth Verification and Basic Rate Limiting
+// All routes require Auth Verification (publicLimiter is mounted at /api)
 router.use(verifyToken);
-router.use(globalLimiter);
 
 // Start or Retrieve Consultation
 router.post('/start', validate(startConsultationSchema), chatController.startConsultation);
@@ -37,8 +37,8 @@ router.get('/:consultationId', validate(validateParams, 'params'), chatControlle
 // Send Standard Message
 router.post('/:consultationId/messages', chatLimiter, validate(validateParams, 'params'), validate(sendMessageSchema), chatController.sendMessage);
 
-// Upload Image Message — sharp optimization before object-storage upload (Azure first, Cloudinary fallback)
-router.post('/:consultationId/upload', chatLimiter, validate(validateParams, 'params'), upload.single('image'), optimizeBuffer, uploadToAzureBlob, uploadToCloudinary, chatController.uploadImage);
+// Upload Image Message — verify consultation ownership BEFORE multer parses/writes buffers
+router.post('/:consultationId/upload', chatLimiter, validate(validateParams, 'params'), (req, res, next) => chatService.verifyOwnershipMiddleware(req, res, next), upload.single('image'), optimizeBuffer, uploadToAzureBlob, uploadToCloudinary, chatController.uploadImage);
 
 // Mark Messages As Read
 router.put('/:consultationId/read', validate(validateParams, 'params'), chatController.markAsRead);

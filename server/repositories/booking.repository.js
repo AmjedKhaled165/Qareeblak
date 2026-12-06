@@ -44,6 +44,31 @@ async function getDeliveryOrdersColumns() {
     return deliveryOrdersColumnsCache;
 }
 
+const BOOKING_SELECT_COLUMNS = [
+    'id', 'user_id', 'provider_id', 'service_id', 'user_name', 'service_name',
+    'provider_name', 'price', 'discount_amount', 'delivery_fee',
+    'commission_amount', 'net_provider_amount', 'is_paid_to_provider',
+    'status', 'details', 'items', 'parent_order_id', 'halan_order_id',
+    'bundle_id', 'courier_id', 'notes', 'order_type', 'source',
+    'appointment_type', 'appointment_date', 'last_updated_by',
+    'booking_date', 'created_at', 'updated_at',
+];
+
+const CORE_BOOKING_SELECT_COLUMNS = [
+    'id', 'user_id', 'provider_id', 'service_id', 'user_name', 'service_name',
+    'provider_name', 'price', 'status', 'details', 'items', 'booking_date',
+];
+
+async function buildBookingSelectList(alias = '') {
+    const cols = await getBookingsColumns();
+    const prefix = alias ? `${alias}.` : '';
+    const selected = cols.size > 0
+        ? BOOKING_SELECT_COLUMNS.filter((c) => cols.has(c))
+        : CORE_BOOKING_SELECT_COLUMNS;
+    const safeList = selected.length > 0 ? selected : ['id'];
+    return safeList.map((c) => `${prefix}${c}`).join(', ');
+}
+
 async function getUsersColumns() {
     if (usersColumnsCache) return usersColumnsCache;
 
@@ -442,8 +467,9 @@ class BookingRepository {
     }
 
     async getBookingInfoById(id) {
+        const bookingCols = await buildBookingSelectList('b');
         const query = `
-            SELECT b.*,
+            SELECT ${bookingCols},
                    p.name as "providerName", p.category as "providerCategory", p.user_id as "providerUserId",
                    u.phone as "providerPhone",
                    s.name as "serviceName", s.price as "servicePrice", s.image as "serviceImage"
@@ -496,7 +522,8 @@ class BookingRepository {
             query += ` AND status = ANY($${params.length})`;
         }
 
-        query += ' RETURNING *';
+        const returningCols = await buildBookingSelectList();
+        query += ` RETURNING ${returningCols}`;
         const result = await client.query(query, params);
         return result.rows[0];
     }
@@ -596,16 +623,18 @@ class BookingRepository {
     }
 
     async rescheduleBooking(id, newDate, newStatus, lastUpdatedBy) {
+        const returningCols = await buildBookingSelectList();
         const result = await pool.query(
-            'UPDATE bookings SET appointment_date = $1, status = $2, last_updated_by = $3 WHERE id = $4 RETURNING *',
+            `UPDATE bookings SET appointment_date = $1, status = $2, last_updated_by = $3 WHERE id = $4 RETURNING ${returningCols}`,
             [newDate, newStatus, lastUpdatedBy, id]
         );
         return result.rows[0];
     }
 
     async confirmAppointment(id, acceptedBy) {
+        const returningCols = await buildBookingSelectList();
         const result = await pool.query(
-            'UPDATE bookings SET status = $1, last_updated_by = $2 WHERE id = $3 RETURNING *',
+            `UPDATE bookings SET status = $1, last_updated_by = $2 WHERE id = $3 RETURNING ${returningCols}`,
             ['confirmed', acceptedBy, id]
         );
         return result.rows[0];

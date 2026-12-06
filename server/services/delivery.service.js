@@ -7,12 +7,14 @@ const { createNotification } = require('../routes/notifications');
 const { performAutoAssign } = require('../utils/driver-assignment');
 const { syncParentOrderStatus } = require('../utils/parent-sync');
 const whatsappRoutes = require('../routes/whatsapp');
+const { encodeEntityId } = require('../utils/obfuscate');
 
 class DeliveryService {
     _emitOrderSync(io, orderId, { status, updates = {}, extraBooking = {} } = {}) {
         if (!io) return;
 
         const normalizedOrderId = Number(orderId);
+        const encodedOrderId = encodeEntityId('order', normalizedOrderId);
         const payloadUpdates = { ...updates };
         if (status && !Object.prototype.hasOwnProperty.call(payloadUpdates, 'status')) {
             payloadUpdates.status = status;
@@ -20,24 +22,42 @@ class DeliveryService {
 
         io.emit('order-updated', {
             orderId: normalizedOrderId,
+            encodedOrderId,
             updates: payloadUpdates,
             status: status || payloadUpdates.status
         });
 
         if (status) {
-            io.emit('order-status-changed', { orderId: normalizedOrderId, status });
+            io.emit('order-status-changed', { orderId: normalizedOrderId, encodedOrderId, status });
         }
 
         io.emit('booking-updated', {
             halanOrderId: normalizedOrderId,
+            encodedOrderId,
             status: status || payloadUpdates.status,
             ...extraBooking
         });
     }
 
     async getOrders(reqUser, query) {
-        const { status, courierId, supervisorId, search, source, page = 1, limit = 50 } = query;
-        const offset = (page - 1) * limit;
+        const { decodeEntityId } = require('../utils/obfuscate');
+        const { status, courierId: rawCourierId, supervisorId: rawSupervisorId, search, source, page = 1, limit = 50, lastId: rawLastId } = query;
+        const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
+        const safePage = Math.max(parseInt(page, 10) || 1, 1);
+        const offset = (safePage - 1) * safeLimit;
+
+        const parseDecodedId = (entity, val) => {
+            if (val === undefined || val === null || String(val).trim() === '') return undefined;
+            const str = String(val).trim();
+            const decoded = decodeEntityId(entity, str);
+            if (decoded !== null) return decoded;
+            const parsed = parseInt(str, 10);
+            return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+        };
+
+        const courierId = parseDecodedId('user', rawCourierId);
+        const supervisorId = parseDecodedId('user', rawSupervisorId);
+        const lastId = parseDecodedId('order', rawLastId);
 
         const result = await deliveryRepo.getOrders({
             role: reqUser.role || reqUser.type,
@@ -47,7 +67,8 @@ class DeliveryService {
             supervisorId,
             search,
             source,
-            limit,
+            limit: safeLimit,
+            lastId,
             offset
         });
 
@@ -148,8 +169,21 @@ class DeliveryService {
             throw new AppError('لقد تجاوزت مهلة التعديل المسموحة (5 دقائق)', 400);
         }
 
+        if (quantityToRemove !== undefined && quantityToRemove !== null) {
+            const qtyToRemoveNum = Number(quantityToRemove);
+            if (!Number.isInteger(qtyToRemoveNum) || qtyToRemoveNum < 1) {
+                throw new AppError('الكمية المطلوب حذفها غير صالحة', 400);
+            }
+        }
+
         if (bookingId) {
-            const bookingRes = await db.query('SELECT items FROM bookings WHERE id = $1', [bookingId]);
+            const bookingRes = await db.query(
+                'SELECT items FROM bookings WHERE id = $1 AND CAST(halan_order_id AS TEXT) = $2',
+                [bookingId, String(orderId)]
+            );
+            if (bookingRes.rows.length === 0) {
+                throw new AppError('الطلب الفرعي لا ينتمي لهذا الطلب', 403);
+            }
             if (bookingRes.rows.length > 0) {
                 const bookingItems = this._parseItems(bookingRes.rows[0].items);
                 if (itemIndex >= 0 && itemIndex < bookingItems.length) {
@@ -164,7 +198,10 @@ class DeliveryService {
                     }
                     
                     const newBookingPrice = bookingItems.reduce((sum, i) => sum + (parseFloat(i.price || i.unit_price || 0) * (parseFloat(i.quantity) || 1)), 0);
-                    await db.query('UPDATE bookings SET items = $1, price = $2, updated_at = NOW() WHERE id = $3', [JSON.stringify(bookingItems), newBookingPrice, bookingId]);
+                    await db.query(
+                        'UPDATE bookings SET items = $1, price = $2, updated_at = NOW() WHERE id = $3 AND CAST(halan_order_id AS TEXT) = $4',
+                        [JSON.stringify(bookingItems), newBookingPrice, bookingId, String(orderId)]
+                    );
                     
                     // Sync parent order items
                     const allBookingsRes = await db.query('SELECT items FROM bookings WHERE CAST(halan_order_id AS TEXT) = $1', [String(orderId)]);
@@ -203,8 +240,11 @@ class DeliveryService {
         }
 
         // Send Notification
-        const { createNotification } = require('../routes/notifications');
-        createNotification(currentOrder.user_id, 'تحديث في الطلب', logMsg, 'status_update', String(orderId), io).catch(e => logger.error('Remove item notification error:', e));
+        const targetUserId = currentOrder.user_id || currentOrder.customer_id;
+        if (targetUserId) {
+            const { createNotification } = require('../routes/notifications');
+            createNotification(targetUserId, logMsg, 'status_update', String(orderId), io, 'تحديث في الطلب').catch(e => logger.error('Remove item notification error:', e));
+        }
 
         return updated;
     }
@@ -246,7 +286,9 @@ class DeliveryService {
 
         let serverPriceMap = new Map();
         if (verifiableIds.length > 0) {
-            const pricesResult = await db.query('SELECT id, price FROM services WHERE id = ANY($1)', [verifiableIds]);
+            const pricesResult = providerId
+                ? await db.query('SELECT id, price FROM services WHERE id = ANY($1) AND provider_id = $2', [verifiableIds, Number(providerId)])
+                : await db.query('SELECT id, price FROM services WHERE id = ANY($1)', [verifiableIds]);
             serverPriceMap = new Map(pricesResult.rows.map(r => [Number(r.id), Number(r.price)]));
         }
 
@@ -262,10 +304,14 @@ class DeliveryService {
                     // Item ID not found in services table — reject to prevent price tampering
                     return null;
                 }
+                const qty = Number(item?.quantity || 1);
+                if (!Number.isInteger(qty) || qty < 1 || qty > 100) {
+                    return null;
+                }
                 return {
                     id: itemId,
                     name: String(item?.name || item?.product_name || '').trim(),
-                    quantity: Math.max(1, Number(item?.quantity || 1)),
+                    quantity: qty,
                     price: serverPrice,
                     notes: item?.notes ? String(item.notes) : undefined,
                     providerId: providerId ? Number(providerId) : (item?.providerId ? Number(item.providerId) : undefined),
@@ -336,8 +382,11 @@ class DeliveryService {
         }
 
         // Send Notification
-        const { createNotification } = require('../routes/notifications');
-        createNotification(currentOrder.user_id, 'تحديث في الطلب', `أضاف العميل ${normalized.length} منتج/منتجات للطلب.`, 'status_update', String(orderId), io).catch(e => logger.error('Add item notification error:', e));
+        const targetUserId = currentOrder.user_id || currentOrder.customer_id;
+        if (targetUserId) {
+            const { createNotification } = require('../routes/notifications');
+            createNotification(targetUserId, `أضاف العميل ${normalized.length} منتج/منتجات للطلب.`, 'status_update', String(orderId), io, 'تحديث في الطلب').catch(e => logger.error('Add item notification error:', e));
+        }
 
         return { order: updated, items: merged };
     }
@@ -616,7 +665,10 @@ class DeliveryService {
             'cancelled': 'تم الإلغاء'
         };
         const statusMsg = `تم تحديث حالة طلبك إلى: ${statusMap[status] || status}`;
-        createNotification(currentOrder.user_id || currentOrder.customer_id, 'تحديث حالة الطلب', statusMsg, 'status_update', String(id), io).catch(e => logger.error('Status notification error:', e));
+        const targetUserId = currentOrder.user_id || currentOrder.customer_id;
+        if (targetUserId) {
+            createNotification(targetUserId, statusMsg, 'status_update', String(id), io, 'تحديث حالة الطلب').catch(e => logger.error('Status notification error:', e));
+        }
 
 
         // Auto-send WhatsApp invoice once courier marks order as delivered
@@ -726,8 +778,9 @@ class DeliveryService {
                 ]
             );
 
+            const orderColsSelect = await deliveryRepo.buildDeliveryOrderSelectList('o');
             const updatedRes = await client.query(
-                `SELECT o.*, c.name AS courier_name, s.name AS supervisor_name
+                `SELECT ${orderColsSelect}, c.name AS courier_name, s.name AS supervisor_name
                  FROM delivery_orders o
                  LEFT JOIN users c ON o.courier_id = c.id
                  LEFT JOIN users s ON o.supervisor_id = s.id
@@ -738,7 +791,12 @@ class DeliveryService {
             await client.query('COMMIT');
 
             if (io) {
-                io.emit('order-assigned', { orderId: Number(orderId), courierId });
+                io.emit('order-assigned', {
+                    orderId: Number(orderId),
+                    encodedOrderId: encodeEntityId('order', orderId),
+                    courierId,
+                    encodedCourierId: courierId ? encodeEntityId('user', courierId) : undefined
+                });
                 this._emitOrderSync(io, orderId, {
                     status: nextStatus,
                     updates: { status: nextStatus, courier_id: courierId },
@@ -751,11 +809,11 @@ class DeliveryService {
                 const { createNotification } = require('../routes/notifications');
                 await createNotification(
                     courierId,
-                    `طلب جديد للوصيل #${orderId}`,
                     `تم تعيينك لتوصيل طلب جديد. يرجى مراجعة قائمة الطلبات.`,
                     'assigned',
                     String(orderId),
-                    io
+                    io,
+                    `طلب جديد للوصيل #${orderId}`
                 );
             } catch (err) {
                 logger.error('Failed to notify courier on assignment:', err);
@@ -809,18 +867,38 @@ class DeliveryService {
             notes
         };
 
-        if (payload.items) {
+        if (payload.items !== undefined) {
             const source = String(currentOrder.source || '').toLowerCase();
             const orderType = String(currentOrder.order_type || '').toLowerCase();
             const isQareeblakSource = source.includes('qareeblak') || source.includes('قريبلك') || orderType === 'app';
 
             if (!isQareeblakSource) {
-                updates.items = payload.items;
+                if (!Array.isArray(payload.items) || payload.items.length === 0 || payload.items.length > 50) {
+                    throw new AppError('قائمة المنتجات غير صالحة', 400);
+                }
+                const sanitizedItems = payload.items.map((item) => {
+                    const price = Number(item?.price ?? item?.unit_price ?? 0);
+                    const quantity = Number(item?.quantity ?? 1);
+                    const name = String(item?.name || item?.product_name || '').trim();
+                    if (!name || !Number.isFinite(price) || price < 0 || !Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
+                        throw new AppError('بيانات أحد المنتجات غير صالحة', 400);
+                    }
+                    return {
+                        ...item,
+                        name,
+                        product_name: item?.product_name ? String(item.product_name).trim() : name,
+                        price,
+                        unit_price: price,
+                        quantity,
+                    };
+                });
+
+                updates.items = sanitizedItems;
                 before.items = currentOrder.items;
-                after.items = payload.items;
+                after.items = sanitizedItems;
                 
-                // Also update the delivery order's total price based on the new items
-                const newPrice = payload.items.reduce((sum, item) => sum + (Number(item.price || item.unit_price || 0) * Number(item.quantity || 1)), 0);
+                // Also update the delivery order's total price based on the validated items
+                const newPrice = sanitizedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
                 updates.price = newPrice;
                 before.price = Number(currentOrder.price || 0);
                 after.price = newPrice;
@@ -875,7 +953,10 @@ class DeliveryService {
         const updated = await deliveryRepo.updateOrder(orderId, { status: targetStatus });
 
         if (io) {
-            io.emit('order-published', { orderId: Number(orderId) });
+            io.emit('order-published', {
+                orderId: Number(orderId),
+                encodedOrderId: encodeEntityId('order', orderId)
+            });
             this._emitOrderSync(io, orderId, { status: targetStatus, updates: { status: targetStatus } });
         }
 
@@ -907,11 +988,12 @@ class DeliveryService {
         }
 
         values.push(orderId);
+        const returningCols = await deliveryRepo.buildDeliveryOrderSelectList();
         const updatedRes = await db.query(
             `UPDATE delivery_orders
              SET ${fields.join(', ')}
              WHERE id = $${values.length}
-             RETURNING *`,
+             RETURNING ${returningCols}`,
             values
         );
 
@@ -919,8 +1001,9 @@ class DeliveryService {
             throw new AppError('الطلب غير موجود', 404);
         }
 
+        const orderColsSelect = await deliveryRepo.buildDeliveryOrderSelectList('o');
         const orderRes = await db.query(
-            `SELECT o.*, c.name AS courier_name, s.name AS supervisor_name
+            `SELECT ${orderColsSelect}, c.name AS courier_name, s.name AS supervisor_name
              FROM delivery_orders o
              LEFT JOIN users c ON o.courier_id = c.id
              LEFT JOIN users s ON o.supervisor_id = s.id

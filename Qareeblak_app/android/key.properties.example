@@ -1,0 +1,5 @@
+# Copy this file to android/key.properties (gitignored) before building a release AAB/APK.
+storePassword=CHANGE_ME_STORE_PASSWORD
+keyPassword=CHANGE_ME_KEY_PASSWORD
+keyAlias=upload
+storeFile=../upload-keystore.jks

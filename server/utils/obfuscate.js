@@ -1,6 +1,10 @@
 const crypto = require('crypto');
 
-const SECRET = process.env.OBFUSCATE_SALT || process.env.JWT_SECRET || 'qareeblak-secret-salt';
+const SECRET = process.env.OBFUSCATE_SALT || process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET || (
+    process.env.NODE_ENV === 'production'
+        ? (() => { throw new Error('OBFUSCATE_SALT or JWT_SECRET is required in production!'); })()
+        : 'qareeblak-secret-salt'
+);
 
 function deriveKey(salt) {
     return crypto.createHash('sha256').update(SECRET + ':' + salt).digest();
@@ -77,10 +81,11 @@ function obfuscateOrder(order) {
 
 function obfuscateUser(user) {
     if (!user) return user;
+    const { password: _password, ...safeUser } = user;
     return {
-        ...user,
-        display_id: user.id,
-        id: encodeEntityId('user', user.id),
+        ...safeUser,
+        display_id: safeUser.id,
+        id: encodeEntityId('user', safeUser.id),
     };
 }
 

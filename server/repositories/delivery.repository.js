@@ -44,6 +44,35 @@ async function getParentOrdersColumns() {
     return parentOrdersColumnsCache;
 }
 
+const DELIVERY_ORDER_COLUMNS = [
+    'id', 'order_number', 'customer_id', 'customer_name', 'customer_phone',
+    'pickup_address', 'delivery_address', 'pickup_lat', 'pickup_lng',
+    'delivery_lat', 'delivery_lng', 'courier_id', 'supervisor_id', 'status',
+    'notes', 'delivery_fee', 'price', 'total_price', 'items', 'source',
+    'order_type', 'tracking_code', 'is_deleted', 'deleted_at',
+    'is_modified_by_courier', 'courier_modified_at', 'courier_modifications',
+    'courier_pricing_updated_at', 'courier_pricing_audit', 'picked_up_at',
+    'delivered_at', 'assigned_at', 'cancelled_at', 'courier_assigned_at',
+    'created_at', 'updated_at',
+];
+
+const CORE_DELIVERY_ORDER_COLUMNS = [
+    'id', 'order_number', 'customer_name', 'customer_phone',
+    'pickup_address', 'delivery_address', 'courier_id', 'supervisor_id',
+    'status', 'notes', 'delivery_fee', 'items', 'source', 'order_type',
+    'tracking_code', 'created_at',
+];
+
+async function buildDeliveryOrderSelectList(alias = '') {
+    const cols = await getDeliveryOrdersColumns();
+    const prefix = alias ? `${alias}.` : '';
+    const selected = cols.size > 0
+        ? DELIVERY_ORDER_COLUMNS.filter((c) => cols.has(c))
+        : CORE_DELIVERY_ORDER_COLUMNS;
+    const safeList = selected.length > 0 ? selected : ['id'];
+    return safeList.map((c) => `${prefix}${c}`).join(', ');
+}
+
 const PLACEHOLDER_NAMES = new Set(['عميل qareeblak', 'qareeblak customer']);
 const PLACEHOLDER_ADDRESSES = new Set(['بدون عنوان', 'no address', 'n/a']);
 
@@ -76,7 +105,7 @@ function parseAddressInfo(rawAddressInfo) {
     if (typeof rawAddressInfo === 'string') {
         const trimmed = rawAddressInfo.trim();
         if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-            try { return JSON.parse(trimmed); } catch {}
+            try { return JSON.parse(trimmed); } catch { }
         }
         const decrypted = vault.decrypt(rawAddressInfo);
         return safeJsonParse(decrypted);
@@ -324,7 +353,16 @@ class DeliveryRepository {
 
         const whereClause = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
 
-        params.push(Math.min(limit, 50));
+        const safeLimit = Math.min(Number(limit) || 50, 50);
+        params.push(safeLimit);
+        const limitIdx = params.length;
+
+        let offsetClause = '';
+        if (!lastId && Number(offset) > 0) {
+            params.push(Number(offset));
+            offsetClause = `OFFSET $${params.length}`;
+        }
+
         const customerJoin = hasCustomerId
             ? 'LEFT JOIN users cu ON o.customer_id = cu.id'
             : 'LEFT JOIN LATERAL (SELECT NULL::text as name, NULL::text as phone) cu ON TRUE';
@@ -333,8 +371,9 @@ class DeliveryRepository {
             ? 'po.address_info as parent_address_info'
             : 'NULL::text as parent_address_info';
 
+        const orderColsSelect = await buildDeliveryOrderSelectList('o');
         const query = `
-            SELECT o.*, 
+            SELECT ${orderColsSelect}, 
                    COALESCE((
                        SELECT bool_and(b.status IN ('ready_for_pickup', 'picked_up', 'in_transit', 'delivered', 'completed'))
                        FROM bookings b
@@ -371,7 +410,8 @@ class DeliveryRepository {
             ${parentJoin}
             ${whereClause}
             ORDER BY o.id DESC
-            LIMIT $${params.length}
+            LIMIT $${limitIdx}
+            ${offsetClause}
         `;
 
         const result = await pool.query(query, params);
@@ -405,8 +445,9 @@ class DeliveryRepository {
             ? 'po.address_info as parent_address_info'
             : 'NULL::text as parent_address_info';
 
+        const orderColsSelect = await buildDeliveryOrderSelectList('o');
         const query = `
-            SELECT o.*, 
+            SELECT ${orderColsSelect}, 
                    COALESCE((
                        SELECT bool_and(b.status IN ('ready_for_pickup', 'picked_up', 'in_transit', 'delivered', 'completed'))
                        FROM bookings b
@@ -485,6 +526,15 @@ class DeliveryRepository {
                       AND cs.courier_id = o.courier_id
                 )
             )`);
+        } else if (normalizedRole === 'provider') {
+            params.push(userId);
+            conditions.push(`EXISTS (
+                SELECT 1
+                FROM bookings b
+                JOIN providers p ON b.provider_id = p.id
+                WHERE CAST(b.halan_order_id AS TEXT) = CAST(o.id AS TEXT)
+                  AND p.user_id = $2
+            )`);
         } else {
             return null;
         }
@@ -502,8 +552,9 @@ class DeliveryRepository {
             ? 'po.address_info as parent_address_info'
             : 'NULL::text as parent_address_info';
 
+        const orderColsSelect = await buildDeliveryOrderSelectList('o');
         const query = `
-            SELECT o.*, 
+            SELECT ${orderColsSelect}, 
                    COALESCE((
                        SELECT bool_and(b.status IN ('ready_for_pickup', 'picked_up', 'in_transit', 'delivered', 'completed'))
                        FROM bookings b
@@ -548,9 +599,21 @@ class DeliveryRepository {
 
     async updateOrderAtomic(id, expectedStatus, updates, client = pool) {
         // [ENTERPRISE] Atomic Compare-and-Swap
-        const fields = Object.keys(updates);
+        const ALLOWED_UPDATE_FIELDS = new Set([
+            'status', 'courier_id', 'supervisor_id', 'delivery_fee', 'notes',
+            'items', 'customer_name', 'customer_phone', 'pickup_address',
+            'delivery_address', 'pickup_lat', 'pickup_lng', 'delivery_lat',
+            'delivery_lng', 'is_deleted', 'deleted_at', 'source', 'order_type',
+            'price', 'total_price', 'picked_up_at', 'delivered_at', 'assigned_at',
+            'cancelled_at', 'courier_assigned_at', 'courier_pricing_updated_at',
+            'is_modified_by_courier', 'courier_modified_at'
+        ]);
+        const fields = Object.keys(updates).filter((f) => ALLOWED_UPDATE_FIELDS.has(f));
+        if (fields.length === 0) {
+            throw new Error('NO_VALID_UPDATE_FIELDS');
+        }
         const setClause = fields.map((f, i) => `${f} = $${i + 1}`).join(', ');
-        const params = [...Object.values(updates), id];
+        const params = [...fields.map((f) => updates[f]), id];
         const cols = await getDeliveryOrdersColumns();
         const updatedAtClause = cols.has('updated_at') ? ', updated_at = NOW()' : '';
 
@@ -561,7 +624,8 @@ class DeliveryRepository {
             query += ` AND status = $${params.length}`;
         }
 
-        query += ` RETURNING *`;
+        const returningCols = await buildDeliveryOrderSelectList();
+        query += ` RETURNING ${returningCols}`;
 
         const result = await client.query(query, params);
         if (result.rowCount === 0) {
@@ -572,6 +636,7 @@ class DeliveryRepository {
 
     async createDeliveryOrder(data, client = pool) {
         const trackingCode = data.trackingCode || generateTrackingCode();
+        const returningCols = await buildDeliveryOrderSelectList();
         const query = `
             INSERT INTO delivery_orders 
             (order_number, customer_name, customer_phone, pickup_address, delivery_address,
@@ -580,7 +645,7 @@ class DeliveryRepository {
              tracking_code)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             ON CONFLICT (tracking_code) DO UPDATE SET tracking_code = EXCLUDED.tracking_code
-            RETURNING *
+            RETURNING ${returningCols}
         `;
         const params = [
             data.orderNumber, data.customerName, data.customerPhone, data.pickupAddress, data.deliveryAddress,
@@ -597,23 +662,23 @@ class DeliveryRepository {
     async createParentOrder(data, client = pool) {
         const cols = await getParentOrdersColumns();
         const priceCol = cols.has('total_price') ? 'total_price' : (cols.has('total_amount') ? 'total_amount' : null);
-        
+
         const insertCols = ['user_id', 'status'];
         const values = ['$1', '$2'];
         const params = [data.userId, 'pending'];
-        
+
         if (priceCol) {
             params.push(data.totalPrice);
             insertCols.push(priceCol);
             values.push(`$${params.length}`);
         }
-        
+
         if (cols.has('details')) {
             params.push(data.details);
             insertCols.push('details');
             values.push(`$${params.length}`);
         }
-        
+
         if (cols.has('address_info')) {
             params.push(data.addressInfo);
             insertCols.push('address_info');
@@ -633,11 +698,11 @@ class DeliveryRepository {
         let uName = data.userName;
         const bColsRes = await pool.query("SELECT column_name FROM information_schema.columns WHERE table_name='bookings'");
         const bCols = new Set(bColsRes.rows.map(r => r.column_name));
-        
+
         const insertCols = ['user_id', 'provider_id', 'service_name', 'provider_name', 'price', 'status'];
         const params = [data.userId, data.providerId, data.serviceName, data.providerName, data.price, 'pending'];
         const values = ['$1', '$2', '$3', '$4', '$5', '$6'];
-        
+
         if (bCols.has('user_name')) {
             params.push(uName);
             insertCols.push('user_name');
@@ -647,25 +712,25 @@ class DeliveryRepository {
             insertCols.push('customer_name');
             values.push(`$${params.length}`);
         }
-        
+
         if (bCols.has('details')) {
             params.push(data.details);
             insertCols.push('details');
             values.push(`$${params.length}`);
         }
-        
+
         if (bCols.has('items')) {
             params.push(JSON.stringify(data.items));
             insertCols.push('items');
             values.push(`$${params.length}`);
         }
-        
+
         if (bCols.has('parent_order_id') && data.parentId) {
             params.push(data.parentId);
             insertCols.push('parent_order_id');
             values.push(`$${params.length}`);
         }
-        
+
         if (bCols.has('halan_order_id') && (data.deliveryOrderId || data.halanOrderId)) {
             params.push(data.deliveryOrderId || data.halanOrderId);
             insertCols.push('halan_order_id');
@@ -687,25 +752,27 @@ class DeliveryRepository {
         return result.rows[0] || null;
     }
 
-    async getLinkedBookings(halanOrderId) {
-        const result = await pool.query(
-            'SELECT id, parent_order_id FROM bookings WHERE CAST(halan_order_id AS TEXT) = $1',
-            [String(halanOrderId)]
-        );
-        return result.rows;
-    }
-
     async updateOrder(id, data) {
-        const fields = Object.keys(data);
+        const ALLOWED_UPDATE_FIELDS = new Set([
+            'status', 'courier_id', 'supervisor_id', 'delivery_fee', 'notes',
+            'items', 'customer_name', 'customer_phone', 'pickup_address',
+            'delivery_address', 'pickup_lat', 'pickup_lng', 'delivery_lat',
+            'delivery_lng', 'is_deleted', 'deleted_at', 'source', 'order_type',
+            'price', 'total_price', 'picked_up_at', 'delivered_at', 'assigned_at',
+            'cancelled_at', 'courier_assigned_at', 'courier_pricing_updated_at',
+            'is_modified_by_courier', 'courier_modified_at'
+        ]);
+        const fields = Object.keys(data).filter((f) => ALLOWED_UPDATE_FIELDS.has(f));
         if (fields.length === 0) return null;
 
         const setClause = fields.map((f, i) => `${f} = $${i + 1}`).join(', ');
-        const params = Object.values(data);
+        const params = fields.map((f) => data[f]);
         params.push(id);
         const cols = await getDeliveryOrdersColumns();
         const updatedAtClause = cols.has('updated_at') ? ', updated_at = NOW()' : '';
 
-        const query = `UPDATE delivery_orders SET ${setClause}${updatedAtClause} WHERE id = $${params.length} RETURNING *`;
+        const returningCols = await buildDeliveryOrderSelectList();
+        const query = `UPDATE delivery_orders SET ${setClause}${updatedAtClause} WHERE id = $${params.length} RETURNING ${returningCols}`;
         const result = await pool.query(query, params);
         return result.rows[0] ? hydrateOrderDisplayFields(result.rows[0]) : null;
     }
@@ -730,7 +797,7 @@ class DeliveryRepository {
 
         for (const booking of bookings) {
             const updates = {};
-            
+
             if (updatedData.customer_name) {
                 if (bCols.has('user_name')) updates.user_name = updatedData.customer_name;
                 else if (bCols.has('customer_name')) updates.customer_name = updatedData.customer_name;
@@ -744,7 +811,7 @@ class DeliveryRepository {
                     providerItems = parsedItems.filter(item => Number(item.providerId) === Number(booking.provider_id) || Number(item.provider_id) === Number(booking.provider_id));
                 }
                 updates.items = JSON.stringify(providerItems);
-                
+
                 const newPrice = providerItems.reduce((sum, item) => sum + (Number(item.price || item.unit_price || 0) * Number(item.quantity || 1)), 0);
                 updates.price = newPrice;
             }
@@ -753,7 +820,7 @@ class DeliveryRepository {
                 const setClause = Object.keys(updates).map((key, i) => `${key} = $${i + 1}`).join(', ');
                 const params = Object.values(updates);
                 params.push(booking.id);
-                
+
                 await pool.query(`UPDATE bookings SET ${setClause} WHERE id = $${params.length}`, params);
             }
         }
@@ -818,12 +885,13 @@ class DeliveryRepository {
             return this.getOrderById(id);
         }
 
+        const returningCols = await buildDeliveryOrderSelectList();
         params.push(id);
         const query = `
             UPDATE delivery_orders
             SET ${setClauses.join(', ')}
             WHERE id = $${params.length}
-            RETURNING *
+            RETURNING ${returningCols}
         `;
 
         const result = await pool.query(query, params);
@@ -832,7 +900,7 @@ class DeliveryRepository {
 
     async getLinkedBookings(orderId) {
         const result = await pool.query(
-            `SELECT id, parent_order_id, status
+            `SELECT id, parent_order_id, provider_id, status
              FROM bookings
              WHERE CAST(halan_order_id AS TEXT) = CAST($1 AS TEXT)`,
             [String(orderId)]
@@ -928,6 +996,10 @@ class DeliveryRepository {
             VALUES ($1, $2, $3, $4, $5, $6)
         `;
         await client.query(query, [orderId, status, userId, notes, latitude, longitude]);
+    }
+
+    async buildDeliveryOrderSelectList(alias = '') {
+        return buildDeliveryOrderSelectList(alias);
     }
 }
 

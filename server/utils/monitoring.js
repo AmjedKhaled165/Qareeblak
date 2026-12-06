@@ -18,14 +18,15 @@ class Monitoring {
     }
 
     static captureException(error, context = {}) {
-        logger.error(error.message, { stack: error.stack, ...context });
+        logger.error({ err: error, ...context }, error.message);
         if (process.env.SENTRY_DSN) {
             Sentry.captureException(error, { extra: context });
         }
     }
 
     static logEvent(message, level = 'info', data = {}) {
-        logger.log(level, message, data);
+        const logFn = typeof logger[level] === 'function' ? logger[level].bind(logger) : logger.info.bind(logger);
+        logFn(data, message);
         if (process.env.SENTRY_DSN && level === 'error') {
             Sentry.captureMessage(message, { level, extra: data });
         }

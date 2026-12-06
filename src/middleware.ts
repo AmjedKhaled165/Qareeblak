@@ -11,7 +11,7 @@ export function middleware(request: NextRequest) {
     // deployed servers where the reverse proxy / CDN may strip or omit
     // the charset from Content-Type headers.
     // The matcher below already excludes static assets, _next, and API routes.
-    if (!pathname.startsWith('/api/')) {
+    if (!pathname.startsWith('/api/') && !pathname.startsWith('/monitoring') && !request.headers.get('rsc')) {
         response.headers.set('Content-Type', 'text/html; charset=utf-8');
     }
 
@@ -31,6 +31,6 @@ export function middleware(request: NextRequest) {
 export const config = {
     matcher: [
         // Match all page routes (not static files, images, fonts, or API routes)
-        '/((?!_next/static|_next/image|api/|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|avif|ico|woff|woff2|ttf|eot|mp3|mp4|json|js|css|map)$).*)',
+        '/((?!_next/static|_next/image|api/|monitoring|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|avif|ico|woff|woff2|ttf|eot|mp3|mp4|json|js|css|map)$).*)',
     ],
 };

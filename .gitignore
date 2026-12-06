@@ -34,6 +34,7 @@ tmp_not_saved.js
 .env.production.local
 *.env
 .env*
+server/.env*
 env*
 env (*)
 **/env*
@@ -42,14 +43,28 @@ env (*)
 # Uploaded files (local dev disk storage — never commit)
 server/uploads/
 
-# Temp files from Claude sessions
+# Temp files & OS artifacts
 tmpclaude-*
+desktop.ini
+Thumbs.db
 
 # Sentry Config File
 .env.sentry-build-plugin
 
-# Firebase service account keys
+# Firebase Service Account Secrets (NEVER COMMIT)
 qareeblak-810d3-firebase-adminsdk-fbsvc-fa85e60b79.json
+server/config/firebase-service-account.json
+**/firebase-service-account*.json
 *firebase-adminsdk*.json
 *service-account*.json
 *.json.bak
+
+# Mobile signing & keystores (NEVER COMMIT)
+*.jks
+*.keystore
+**/key.properties
+!**/key.properties.example
+*.p12
+*.p8
+*.mobileprovision
+*.cer

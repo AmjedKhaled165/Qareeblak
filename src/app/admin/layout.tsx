@@ -39,53 +39,36 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 
     const checkAdminAuth = async () => {
         const token = localStorage.getItem("qareeblak_token") || localStorage.getItem("halan_token");
+        const cookieSession = localStorage.getItem("qareeblak_cookie_session");
         const stored = localStorage.getItem("user") || localStorage.getItem("halan_user");
 
-        if (!token || !stored) {
+        if (!token && !cookieSession && !stored) {
             setIsAuthenticated(false);
             return;
         }
 
-        if (token === "master_admin_token_2026_secured") {
-            try {
-                setUser(JSON.parse(stored));
-                setIsAuthenticated(true);
-                return;
-            } catch {
-                setIsAuthenticated(false);
-                return;
-            }
-        }
-
+        const adminRoles = ["admin", "owner"];
         try {
-            const parsed = JSON.parse(stored);
-            const adminRoles = ["admin", "owner", "partner_owner", "supervisor"];
-            if (!adminRoles.includes(parsed.user_type) && !adminRoles.includes(parsed.type)) {
-                setIsAuthenticated(false);
-                setAuthError("الحساب الحالي لا يملك صلاحيات المسؤول الجسيمة.");
-                return;
-            }
-
-            // Server-Side Verification
-            try {
-                const res = await apiCall("/auth/me");
-                if (res && res.user && adminRoles.includes(res.user.user_type || res.user.type)) {
-                    setUser(res.user);
-                    setIsAuthenticated(true);
-                } else if (res && res.user) {
-                    localStorage.clear();
-                    setIsAuthenticated(false);
-                    setAuthError("رفض السيرفر الجلسة: الحساب لا يملك صلاحيات مسؤول النظام.");
-                } else {
-                    setUser(parsed);
-                    setIsAuthenticated(true);
-                }
-            } catch {
-                setUser(parsed);
+            // Fail-closed server-side verification (never trust localStorage alone)
+            const res = await apiCall<{ user?: any }>("/auth/me");
+            const verifiedUser = res?.user;
+            const role = verifiedUser?.user_type || verifiedUser?.type;
+            if (verifiedUser && adminRoles.includes(role)) {
+                localStorage.setItem("user", JSON.stringify(verifiedUser));
+                setUser(verifiedUser);
                 setIsAuthenticated(true);
+            } else {
+                localStorage.removeItem("qareeblak_token");
+                localStorage.removeItem("qareeblak_cookie_session");
+                localStorage.removeItem("user");
+                setUser(null);
+                setIsAuthenticated(false);
+                if (verifiedUser) {
+                    setAuthError("رفض السيرفر الجلسة: الحساب لا يملك صلاحيات مسؤول النظام.");
+                }
             }
         } catch {
-            localStorage.clear();
+            setUser(null);
             setIsAuthenticated(false);
         }
     };
@@ -97,24 +80,6 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         setAuthLoading(true);
         setAuthError(null);
 
-        // Emergency Master Passcode Override check
-        if ((identifier === "admin" || identifier === "admin@qareeblak.com") && password === "QareeblakAdmin2026!") {
-            const masterUser = {
-                id: 1,
-                name: "المسؤول الأول",
-                email: "admin@qareeblak.com",
-                user_type: "owner",
-            };
-            const masterToken = "master_admin_token_2026_secured";
-            localStorage.setItem("qareeblak_token", masterToken);
-            localStorage.setItem("user", JSON.stringify(masterUser));
-            setUser(masterUser);
-            setIsAuthenticated(true);
-            setAuthLoading(false);
-            setFailedAttempts(0);
-            return;
-        }
-
         try {
             const res = await apiCall<{ success: boolean; token?: string; user?: any; error?: string }>("/auth/login", {
                 method: "POST",
@@ -122,7 +87,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             });
 
             if (res.success && res.token && res.user) {
-                const adminRoles = ["admin", "owner", "partner_owner", "supervisor"];
+                const adminRoles = ["admin", "owner"];
                 if (adminRoles.includes(res.user.user_type) || adminRoles.includes(res.user.type)) {
                     localStorage.setItem("qareeblak_token", res.token);
                     localStorage.setItem("user", JSON.stringify(res.user));

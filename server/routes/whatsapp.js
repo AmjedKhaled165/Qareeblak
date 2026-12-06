@@ -1,4 +1,4 @@
-﻿// WhatsApp Integration via Evolution API
+// WhatsApp Integration via Evolution API
 // Handles webhook events and sends order invoices
 
 const express = require('express');
@@ -205,15 +205,23 @@ async function sendWhatsAppMessage(phone, message) {
  */
 async function sendOrderInvoice(orderId) {
     try {
+        const { decodeEntityId } = require('../utils/obfuscate');
+        const resolvedOrderId =
+            decodeEntityId('order', String(orderId)) ||
+            decodeEntityId('booking', String(orderId)) ||
+            orderId;
+
         // Get order details with courier info
         const orderResult = await pool.query(`
-            SELECT o.*, 
+            SELECT o.id, o.order_number, o.customer_name, o.customer_phone,
+                   o.pickup_address, o.delivery_address, o.status, o.notes,
+                   o.delivery_fee, o.items, o.tracking_code, o.created_at,
                    c.name as courier_name,
                    c.phone as courier_phone
             FROM delivery_orders o
             LEFT JOIN users c ON o.courier_id = c.id
             WHERE o.id = $1
-        `, [orderId]);
+        `, [resolvedOrderId]);
 
         if (orderResult.rows.length === 0) {
             logger.error('Order not found:', orderId);
@@ -267,22 +275,9 @@ async function sendOrderInvoice(orderId) {
     }
 }
 
-// ============ WEBHOOK ENDPOINT ============
-// This is the URL you'll put in Evolution API webhook settings
-
-// TRUSTED_SERVER_IP: requests from the same server (wa.qareeblak.com co-hosted) bypass HMAC
-const TRUSTED_SERVER_IP = '4.251.193.65';
-
 // CRIT-01: Webhook HMAC Signature Verification
 // Evolution API must be configured to sign webhooks with EVOLUTION_WEBHOOK_SECRET
 function verifyEvolutionWebhook(req) {
-    // Allow requests originating from our own server IP without HMAC check
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
-    if (clientIp.includes(TRUSTED_SERVER_IP)) {
-        logger.debug(`[Webhook] Trusted server IP bypass: ${clientIp}`);
-        return true;
-    }
-
     if (!EVOLUTION_WEBHOOK_SECRET) {
         // In dev mode without secret, allow through but warn
         if (process.env.NODE_ENV === 'production') {
@@ -294,7 +289,7 @@ function verifyEvolutionWebhook(req) {
     }
     const signature = req.headers['x-evolution-hmac-sha256'] || req.headers['x-hub-signature-256'];
     if (!signature) return false;
-    const rawBody = JSON.stringify(req.body);
+    const rawBody = req.rawBody ? req.rawBody : Buffer.from(JSON.stringify(req.body || {}));
     const computed = 'sha256=' + crypto.createHmac('sha256', EVOLUTION_WEBHOOK_SECRET)
         .update(rawBody)
         .digest('hex');
@@ -334,8 +329,8 @@ router.post('/webhook', async (req, res) => {
 
         res.json({ success: true, received: true });
     } catch (error) {
-        logger.error('Webhook error:', error);
-        res.status(500).json({ success: false, error: error.message });
+        logger.error({ err: error, requestId: req.id }, 'Webhook error');
+        res.status(500).json({ success: false, error: 'تعذر معالجة إشعار الويب هوك' });
     }
 });
 
@@ -346,10 +341,13 @@ router.post('/send-invoice/:orderId', verifyToken, isAdmin, async (req, res) => 
     try {
         const { orderId } = req.params;
         const result = await sendOrderInvoice(orderId);
-        res.json(result);
+        if (!result?.success) {
+            return res.status(502).json({ success: false, error: 'تعذر إرسال الفاتورة عبر واتساب' });
+        }
+        res.json({ success: true, message: 'تم إرسال الفاتورة بنجاح' });
     } catch (error) {
-        logger.error('Send invoice error:', error);
-        res.status(500).json({ success: false, error: error.message });
+        logger.error({ err: error, requestId: req.id, userId: req.user?.id }, 'Send invoice error');
+        res.status(500).json({ success: false, error: 'حدث خطأ أثناء إرسال الفاتورة' });
     }
 });
 
@@ -366,7 +364,8 @@ router.get('/status', verifyToken, isAdmin, async (req, res) => {
         const data = await response.json();
         res.json({ success: true, status: data });
     } catch (error) {
-        res.json({ success: false, error: error.message });
+        logger.error({ err: error, requestId: req.id, userId: req.user?.id }, 'WhatsApp status check error');
+        res.status(502).json({ success: false, error: 'تعذر الاتصال بخدمة واتساب حالياً' });
     }
 });
 

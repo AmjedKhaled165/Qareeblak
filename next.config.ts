@@ -5,6 +5,7 @@ const isProd = process.env.NODE_ENV === 'production';
 const sentryDsn = process.env.NEXT_PUBLIC_SENTRY_DSN || process.env.SENTRY_DSN;
 
 const nextConfig: NextConfig = {
+  poweredByHeader: false,
   // Allow explicit opt-out for CI/Docker, but validate by default.
   typescript: {
     ignoreBuildErrors: process.env.NEXT_DISABLE_TYPECHECK === '1',
@@ -31,17 +32,17 @@ const nextConfig: NextConfig = {
     deviceSizes: [640, 750, 828, 1080, 1200],
     imageSizes: [16, 32, 48, 64, 96, 128, 256, 384],
     minimumCacheTTL: 60,
-    dangerouslyAllowSVG: true,
+    dangerouslyAllowSVG: false,
     contentDispositionType: 'attachment',
     remotePatterns: [
-      {
-        protocol: 'http',
-        hostname: 'localhost',
-      },
-      {
-        protocol: 'https',
-        hostname: '**',
-      },
+      ...(isProd ? [] : [{ protocol: 'http' as const, hostname: 'localhost' }]),
+      { protocol: 'https' as const, hostname: 'qareeblak.com' },
+      { protocol: 'https' as const, hostname: 'www.qareeblak.com' },
+      { protocol: 'https' as const, hostname: 'api.qareeblak.com' },
+      { protocol: 'https' as const, hostname: 'res.cloudinary.com' },
+      { protocol: 'https' as const, hostname: '**.blob.core.windows.net' },
+      { protocol: 'https' as const, hostname: 'lh3.googleusercontent.com' },
+      { protocol: 'https' as const, hostname: 'images.unsplash.com' },
     ],
   },
 
@@ -88,9 +89,9 @@ const nextConfig: NextConfig = {
       "img-src 'self' data: blob: https:",
       "media-src 'self' blob:",
       // WebSocket + API + Firebase endpoints
-      `connect-src 'self' ws: wss: https://qareeblak.com https://www.qareeblak.com https://api.qareeblak.com https://wa.qareeblak.com https://firebaseapp.com https://firebase.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://qareeblak-czasfjejcvcyhyak.francecentral-01.azurewebsites.net https://*.azurewebsites.net${isDev ? ' http://127.0.0.1:5000 http://localhost:5000' : ''}`,
+      `connect-src 'self' ${isDev ? 'ws: wss: http://127.0.0.1:5000 http://localhost:5000 ' : ''}wss://qareeblak.com wss://www.qareeblak.com wss://api.qareeblak.com https://qareeblak.com https://www.qareeblak.com https://api.qareeblak.com https://wa.qareeblak.com https://firebaseapp.com https://firebase.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com`,
       // Google OAuth popup
-      "frame-src 'self' https://accounts.google.com https://qareeblak.firebaseapp.com https://qareeblak-810d3.firebaseapp.com",
+      "frame-src 'self' https://accounts.google.com https://qareeblak.firebaseapp.com https://qareeblak-810d3.firebaseapp.com https://qareeblak-assiut.firebaseapp.com",
       "frame-ancestors 'none'",
       "object-src 'none'",
       "base-uri 'self'",

@@ -431,6 +431,17 @@ export const authApi = {
     },
 
     logout() {
+        if (typeof window !== 'undefined') {
+            const csrfToken = getCookieValue('csrfToken');
+            const headers: Record<string, string> = {};
+            if (csrfToken) headers['x-csrf-token'] = csrfToken;
+            fetch(`${BASE_URL}/auth/logout`, {
+                method: 'POST',
+                credentials: 'include',
+                headers,
+                keepalive: true,
+            }).catch(() => {});
+        }
         localStorage.removeItem('qareeblak_token');
         localStorage.removeItem('qareeblak_cookie_session');
         localStorage.removeItem('qareeblak_user');

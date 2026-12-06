@@ -331,7 +331,7 @@ class ProviderRepository {
         }
 
         const result = await pool.query(
-            'UPDATE providers SET is_online = $1 WHERE id = $2 RETURNING *',
+            'UPDATE providers SET is_online = $1 WHERE id = $2 RETURNING id, user_id, name, is_online',
             [is_online, id]
         );
 

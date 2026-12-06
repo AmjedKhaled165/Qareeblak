@@ -4,6 +4,7 @@
  */
 const db = require('../db');
 const AppError = require('../utils/appError');
+const logger = require('../utils/logger');
 const crypto = require('crypto');
 
 class WheelService {
@@ -75,8 +76,15 @@ class WheelService {
 
             // Send Notification
             const { createNotification } = require('../routes/notifications');
-            if (winningPrize.prize_type !== 'hard_luck') {
-                createNotification(userId, 'عجلة الحظ', `مبروك! لقد فزت بـ ${winningPrize.name} 🎉 من عجلة الحظ.`, 'wheel_spin', String(winningPrize.id)).catch(e => logger.error('Wheel notification error:', e));
+            if (winningPrize.prize_type !== 'hard_luck' && winningPrize.prize_type !== 'no_prize') {
+                createNotification(
+                    userId,
+                    `مبروك! لقد فزت بـ ${winningPrize.name} 🎉 من عجلة الحظ.`,
+                    'wheel_spin',
+                    String(winningPrize.id),
+                    null,
+                    'عجلة الحظ'
+                ).catch(e => logger.error('Wheel notification error:', e));
             }
 
             return {
@@ -100,16 +108,21 @@ class WheelService {
      * Get all active prizes (public display)
      */
     async getActivePrizes() {
+        const { encodeEntityId } = require('../utils/obfuscate');
         const result = await db.query(
             'SELECT id, name, prize_type, prize_value, color, provider_id, min_order_amount, expiry_days FROM wheel_prizes WHERE is_active = TRUE AND (max_uses IS NULL OR used_count < max_uses)'
         );
-        return result.rows;
+        return result.rows.map((row) => ({
+            ...row,
+            encoded_provider_id: row.provider_id ? encodeEntityId('provider', row.provider_id) : null,
+        }));
     }
 
     /**
      * Get unused and non-expired prizes for a specific user
      */
     async getUserPrizes(userId) {
+        const { encodeEntityId } = require('../utils/obfuscate');
         const result = await db.query(`
             SELECT up.id as user_prize_id, wp.id, wp.name, wp.prize_type, wp.prize_value, wp.color, wp.min_order_amount, wp.provider_id, up.expires_at, up.won_at
             FROM user_prizes up
@@ -117,13 +130,18 @@ class WheelService {
             WHERE up.user_id = $1 AND up.is_used = FALSE AND (up.expires_at IS NULL OR up.expires_at > NOW())
             ORDER BY up.won_at DESC
         `, [userId]);
-        return result.rows;
+        return result.rows.map((row) => ({
+            ...row,
+            encoded_provider_id: row.provider_id ? encodeEntityId('provider', row.provider_id) : null,
+        }));
     }
 
     // ─── ADMIN ──────────────────────────────────────────────────────────────────
 
     async getAllPrizes() {
-        const result = await db.query('SELECT * FROM wheel_prizes ORDER BY created_at DESC');
+        const result = await db.query(
+            'SELECT id, name, prize_type, prize_value, provider_id, probability, color, min_order_amount, expiry_days, max_uses, used_count, is_active, created_at FROM wheel_prizes ORDER BY created_at DESC'
+        );
         return result.rows;
     }
 
@@ -131,7 +149,7 @@ class WheelService {
         const result = await db.query(`
             INSERT INTO wheel_prizes (name, prize_type, prize_value, provider_id, probability, color, min_order_amount, expiry_days, max_uses)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            RETURNING *
+            RETURNING id, name, prize_type, prize_value, provider_id, probability, color, min_order_amount, expiry_days, max_uses, used_count, is_active, created_at
         `, [name, prize_type, prize_value, provider_id || null, probability, color, min_order_amount || 0, expiry_days || 7, max_uses || null]);
         return result.rows[0];
     }
@@ -143,7 +161,7 @@ class WheelService {
                 probability = $5, color = $6, min_order_amount = $7, expiry_days = $8,
                 max_uses = $9, is_active = $10
             WHERE id = $11
-            RETURNING *
+            RETURNING id, name, prize_type, prize_value, provider_id, probability, color, min_order_amount, expiry_days, max_uses, used_count, is_active, created_at
         `, [name, prize_type, prize_value, provider_id || null, probability, color, min_order_amount || 0, expiry_days || 7, max_uses || null, is_active, id]);
 
         if (result.rows.length === 0) throw new AppError('الجائزة غير موجودة', 404);

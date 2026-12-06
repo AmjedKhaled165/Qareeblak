@@ -1,6 +1,7 @@
 const pool = require('../db');
 const { syncParentOrderStatus } = require('./parent-sync');
 const logger = require('./logger');
+const { encodeEntityId } = require('./obfuscate');
 
 let usersColumnsCache = null;
 
@@ -199,9 +200,15 @@ const performAutoAssign = async (orderId, userId, appIo, targetStatus = 'assigne
 
             // Emit socket events so owner/courier dashboards refresh immediately.
             if (appIo) {
-                appIo.emit('order-assigned', { orderId, supervisorId: selectedSupervisor.id, supervisorName: selectedSupervisor.name });
-                appIo.emit('order-status-changed', { orderId, status: targetStatus });
-                appIo.emit('booking-updated', { halanOrderId: orderId, status: targetStatus });
+                const encodedOrderId = encodeEntityId('order', orderId);
+                appIo.emit('order-assigned', {
+                    orderId,
+                    encodedOrderId,
+                    supervisorId: selectedSupervisor.id,
+                    supervisorName: selectedSupervisor.name
+                });
+                appIo.emit('order-status-changed', { orderId, encodedOrderId, status: targetStatus });
+                appIo.emit('booking-updated', { halanOrderId: orderId, encodedOrderId, status: targetStatus });
             }
 
             // Sync parent order state for grouped orders linked to this delivery order.

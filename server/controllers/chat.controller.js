@@ -4,6 +4,7 @@ const pool = require('../db');
 const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
 const logger = require('../utils/logger');
+const { encodeEntityId, decodeEntityId } = require('../utils/obfuscate');
 
 exports.startConsultation = catchAsync(async (req, res, next) => {
     const { providerId: rawProviderId } = req.body;
@@ -35,11 +36,12 @@ exports.getMessages = catchAsync(async (req, res, next) => {
     const { limit = 50, lastId = null } = req.query; // lastId بدل offset
     const userId = req.user.id;
 
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
     const { messages, consultation, nextLastId, hasMore } = await chatService.getMessages(
         consultationId,
         userId,
-        parseInt(limit),
-        lastId ? parseInt(lastId) : null
+        safeLimit,
+        lastId ? parseInt(lastId, 10) : null
     );
 
     res.status(200).json({ success: true, messages, consultation, nextLastId, hasMore });
@@ -53,7 +55,8 @@ exports.sendMessage = catchAsync(async (req, res, next) => {
     const savedMessage = await chatService.sendMessage(consultationId, userId, { ...req.body, io });
 
     if (io) {
-        io.to(`chat-${consultationId}`).emit('new-message', savedMessage);
+        const canonicalCid = decodeEntityId('consultation', consultationId) || consultationId;
+        io.to(`chat-${canonicalCid}`).emit('new-message', savedMessage);
     }
 
     res.status(200).json({ success: true, message: savedMessage });
@@ -83,7 +86,8 @@ exports.uploadImage = catchAsync(async (req, res, next) => {
     });
 
     if (io) {
-        io.to(`chat-${consultationId}`).emit('new-message', savedMessage);
+        const canonicalCid = decodeEntityId('consultation', consultationId) || consultationId;
+        io.to(`chat-${canonicalCid}`).emit('new-message', savedMessage);
     }
 
     res.status(200).json({ success: true, message: savedMessage });
@@ -97,8 +101,9 @@ exports.markAsRead = catchAsync(async (req, res, next) => {
 
     const io = req.app.get('io');
     if (io && markedCount > 0) {
-        io.to(`chat-${consultationId}`).emit('messages-read', {
-            consultationId,
+        const canonicalCid = decodeEntityId('consultation', consultationId) || consultationId;
+        io.to(`chat-${canonicalCid}`).emit('messages-read', {
+            consultationId: canonicalCid,
             readBy: userId,
             messageIds
         });
@@ -115,7 +120,8 @@ exports.sendQuote = catchAsync(async (req, res, next) => {
 
     const io = req.app.get('io');
     if (io) {
-        io.to(`chat-${consultationId}`).emit('new-message', savedMessage);
+        const canonicalCid = decodeEntityId('consultation', consultationId) || consultationId;
+        io.to(`chat-${canonicalCid}`).emit('new-message', savedMessage);
     }
 
     res.status(200).json({ success: true, message: savedMessage });
@@ -129,8 +135,14 @@ exports.acceptQuote = catchAsync(async (req, res, next) => {
 
     const io = req.app.get('io');
     if (io) {
-        io.to(`chat-${consultationId}`).emit('new-message', sysMsg);
-        io.emit('new-booking', booking);
+        const canonicalCid = decodeEntityId('consultation', consultationId) || consultationId;
+        io.to(`chat-${canonicalCid}`).emit('new-message', sysMsg);
+        const enrichedBooking = {
+            ...booking,
+            encodedProviderId: booking?.provider_id ? encodeEntityId('provider', booking.provider_id) : undefined,
+        };
+        io.emit('new-booking', enrichedBooking);
+        io.emit('new_booking', enrichedBooking);
     }
 
     res.status(201).json({ success: true, booking, message: 'تم إنشاء الطلب بنجاح' });

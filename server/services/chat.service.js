@@ -41,6 +41,16 @@ class ChatService {
         return { consultationId: String(newId), isExisting: false };
     }
 
+    async verifyOwnershipMiddleware(req, res, next) {
+        try {
+            const consultationId = req.params.consultationId;
+            await this._verifyOwnership(consultationId, req.user.id);
+            next();
+        } catch (err) {
+            next(err);
+        }
+    }
+
     async getMessages(consultationId, userId, limit = 50, lastId = null) {
         const consultation = await this._verifyOwnership(consultationId, userId);
         const messages = await chatRepo.getMessages(consultationId, limit, lastId);
@@ -48,8 +58,9 @@ class ChatService {
         return { messages, consultation, nextLastId, hasMore: messages.length === limit };
     }
 
-    async sendMessage(consultationId, userId, { senderType, message, imageUrl, io }) {
+    async sendMessage(consultationId, userId, { message, imageUrl, io }) {
         const consult = await this._verifyOwnership(consultationId, userId);
+        const canonicalSenderType = String(userId) === String(consult.customer_id) ? 'customer' : 'pharmacist';
 
         const { sanitizeChatMessage } = require('../utils/chat-security');
         const { sanitizedMessage, isMasked } = sanitizeChatMessage(message);
@@ -57,7 +68,7 @@ class ChatService {
         const savedMessage = await chatRepo.saveMessage({
             consultationId,
             senderId: userId,
-            senderType,
+            senderType: canonicalSenderType,
             message: sanitizedMessage,
             imageUrl
         });
@@ -79,7 +90,7 @@ class ChatService {
         if (recipientId) {
             const msgType = imageUrl ? 'أرسل صورة' : message;
             const { createNotification } = require('../routes/notifications');
-            createNotification(recipientId, 'رسالة جديدة', msgType, 'chat_alert', String(consultationId), io).catch(e => logger.error('Chat notification error:', e));
+            createNotification(recipientId, msgType, 'chat_alert', String(consultationId), io, 'رسالة جديدة').catch(e => logger.error('Chat notification error:', e));
         }
 
         return savedMessage;
@@ -148,13 +159,17 @@ class ChatService {
         try {
             // [ENTERPRISE HARDENING] Atomic lock: Lock the message row to prevent parallel acceptance race conditions
             const lockRes = await client.query(
-                'SELECT message FROM chat_messages WHERE id = $1 AND consultation_id = $2 FOR UPDATE',
+                'SELECT message, message_type, sender_type FROM chat_messages WHERE id = $1 AND consultation_id = $2 FOR UPDATE',
                 [messageId, consultationId]
             );
 
             if (lockRes.rows.length === 0) throw new AppError('العرض غير موجود', 404);
+            const row = lockRes.rows[0];
+            if (row.message_type !== 'order_quote' || row.sender_type !== 'pharmacist') {
+                throw new AppError('الرسالة المحددة ليست عرض سعر صالحاً', 400);
+            }
 
-            const quoteData = JSON.parse(lockRes.rows[0].message);
+            const quoteData = JSON.parse(row.message);
             if (quoteData.status === 'accepted') {
                 throw new AppError('تم قبول هذا العرض مسبقاً', 400);
             }
@@ -207,10 +222,11 @@ class ChatService {
                 const { createNotification } = require('../routes/notifications');
                 createNotification(
                     providerInfo.user_id,
-                    'طلب جديد',
                     `تم إنشاء طلب جديد برقم #${booking.id} من العميل ${customerInfo.name}`,
                     'order_alert',
-                    String(booking.id)
+                    String(booking.id),
+                    null,
+                    'طلب جديد'
                 ).catch(e => logger.error('Booking notification error:', e));
             }
             

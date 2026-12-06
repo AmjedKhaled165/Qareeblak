@@ -1,8 +1,29 @@
 const sharp = require('sharp');
 const path = require('path');
 const fs = require('fs').promises;
+const AppError = require('../utils/appError');
 const { v2: cloudinary } = require('cloudinary');
 const { BlobServiceClient } = require('@azure/storage-blob');
+
+const validateImageMagicBytes = (buffer) => {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
+    // JPEG: FF D8 FF
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return true;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+        buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+        buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+    ) return true;
+    // WEBP: "RIFF" .... "WEBP"
+    if (
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) return true;
+    // AVIF: .... "ftypavif" or "ftypavis"
+    const ftyp = buffer.subarray(4, 12).toString('ascii');
+    if (ftyp === 'ftypavif' || ftyp === 'ftypavis') return true;
+    return false;
+};
 
 // ─────────────────────────────────────────────────────────────────
 // CONFIG
@@ -55,16 +76,24 @@ const processBuffer = async (buffer) => {
 // HELPER: Process file on disk (for diskStorage path)
 // ─────────────────────────────────────────────────────────────────
 const processFile = async (file) => {
-    const outputPath = file.path.replace(path.extname(file.path), `.${IMAGE_CONFIG.format}`);
+    const fileBuf = await fs.readFile(file.path);
+    if (!validateImageMagicBytes(fileBuf)) {
+        try { await fs.unlink(file.path); } catch (_) {}
+        throw new AppError('نوع الملف الفعلي لا يطابق صورة صالحة', 400);
+    }
+    const parsedPath = path.parse(file.path);
+    const outputPath = path.join(parsedPath.dir, `${parsedPath.name}.${IMAGE_CONFIG.format}`);
 
     await applyOutputFormat(
-        sharp(file.path)
+        sharp(fileBuf)
             .rotate()
             .resize({ width: IMAGE_CONFIG.maxWidth, withoutEnlargement: true })
     ).toFile(outputPath);
 
     // Delete original to save space
-    try { await fs.unlink(file.path); } catch (_) { /* ignore */ }
+    if (outputPath !== file.path) {
+        try { await fs.unlink(file.path); } catch (_) { /* ignore */ }
+    }
 
     file.path = outputPath;
     file.mimetype = getOutputMimeType();
@@ -89,8 +118,11 @@ const optimizeImage = async (req, res, next) => {
         }
         next();
     } catch (error) {
+        if (req.file?.path) {
+            try { await fs.unlink(req.file.path); } catch (_) {}
+        }
         console.error('[Sharp] Image optimization failed:', error.message);
-        next(); // Proceed anyway – don't block the upload
+        next(error instanceof AppError ? error : new AppError('تعذر معالجة الصورة المرفقة — تأكد من سلامة الملف', 400));
     }
 };
 
@@ -102,13 +134,16 @@ const optimizeBuffer = async (req, res, next) => {
     if (!req.file?.buffer) return next();
 
     try {
+        if (!validateImageMagicBytes(req.file.buffer)) {
+            return next(new AppError('نوع الملف الفعلي لا يطابق صورة صالحة', 400));
+        }
         req.file.buffer = await processBuffer(req.file.buffer);
         req.file.mimetype = getOutputMimeType();
-        req.file.originalname = req.file.originalname.replace(/\.[^.]+$/, `.${IMAGE_CONFIG.format}`);
+        req.file.originalname = `upload.${IMAGE_CONFIG.format}`;
         next();
     } catch (error) {
         console.error('[Sharp] Buffer optimization failed:', error.message);
-        next(); // Proceed anyway
+        next(error instanceof AppError ? error : new AppError('تعذر معالجة الصورة المرفقة — تأكد من سلامة الملف', 400));
     }
 };
 
@@ -176,4 +211,4 @@ const uploadToCloudinary = async (req, res, next) => {
     }
 };
 
-module.exports = { optimizeImage, optimizeBuffer, uploadToAzureBlob, uploadToCloudinary };
+module.exports = { optimizeImage, optimizeBuffer, uploadToAzureBlob, uploadToCloudinary, validateImageMagicBytes };

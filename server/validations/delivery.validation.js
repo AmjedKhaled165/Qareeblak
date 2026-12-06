@@ -40,7 +40,17 @@ const createDeliveryOrderSchema = z.object({
 });
 
 const updateDeliveryOrderSchema = createDeliveryOrderSchema.partial().extend({
-    status: z.enum(['pending', 'ready_for_pickup', 'assigned', 'picked_up', 'in_transit', 'delivered', 'cancelled']).optional()
+    status: z.enum(['pending', 'ready_for_pickup', 'assigned', 'picked_up', 'in_transit', 'delivered', 'cancelled']).optional(),
+    customer_name: z.string().min(1).max(150).optional(),
+    customer_phone: z.string().min(8).max(25).optional(),
+    pickup_address: z.string().max(300).optional().nullable(),
+    delivery_address: z.string().min(1).max(300).optional(),
+    delivery_fee: z.coerce.number().nonnegative().optional(),
+    courier_id: flexibleIdSchema,
+    courier_name: z.string().max(150).optional().nullable(),
+    supervisor_id: flexibleIdSchema,
+    order_type: z.enum(['app', 'manual']).optional(),
+    items: z.union([z.array(deliveryItemSchema), z.string()]).optional(),
 });
 
 const statusUpdateSchema = z.object({
@@ -79,10 +89,46 @@ const updateOrderMetaSchema = z.object({
     message: 'يجب إرسال حقل واحد على الأقل للتحديث'
 });
 
+const courierPricingItemSchema = z.object({
+    id: flexibleIdSchema,
+    name: z.string().min(1).max(200).optional(),
+    product_name: z.string().min(1).max(200).optional(),
+    price: z.coerce.number().nonnegative().optional(),
+    unit_price: z.coerce.number().nonnegative().optional(),
+    quantity: z.coerce.number().int().min(1).max(100).optional().default(1),
+    providerId: flexibleIdSchema,
+    providerName: z.string().max(150).optional(),
+    notes: z.string().max(500).optional(),
+}).passthrough();
+
 const courierPricingSchema = z.object({
-    deliveryFee: z.number().nonnegative('رسوم التوصيل يجب أن تكون رقماً موجباً'),
-    notes: z.string().optional(),
-    items: z.any().optional()
+    deliveryFee: z.coerce.number().nonnegative('رسوم التوصيل يجب أن تكون رقماً موجباً'),
+    notes: z.string().max(1000).optional(),
+    items: z.array(courierPricingItemSchema).min(1).max(50).optional()
+});
+
+const customerOrdersLookupSchema = z.object({
+    phone: z.string().max(30).optional().nullable(),
+    userId: z.union([z.number().int().positive(), z.string().min(1).max(128)]).optional().nullable(),
+});
+
+const customerRemoveItemSchema = z.object({
+    bookingId: z.union([z.number().int().positive(), z.string().min(1).max(128)]).optional().nullable(),
+    itemIndex: z.coerce.number().int().min(0).max(200),
+    quantityToRemove: z.coerce.number().int().min(1).max(100).optional().nullable(),
+});
+
+const customerAddItemsBulkSchema = z.object({
+    providerId: flexibleIdSchema,
+    items: z.array(z.object({
+        id: z.union([z.number().int().positive(), z.string().min(1).max(64)]),
+        name: z.string().min(1).max(200).optional(),
+        product_name: z.string().min(1).max(200).optional(),
+        quantity: z.coerce.number().int().min(1).max(100).optional().default(1),
+        notes: z.string().max(500).optional().nullable(),
+        providerId: flexibleIdSchema,
+        providerName: z.string().max(150).optional(),
+    })).min(1, 'يجب إضافة منتج واحد على الأقل').max(30),
 });
 
 const validate = (schema, target = 'body') => (req, res, next) => {
@@ -104,5 +150,8 @@ module.exports = {
     assignCourierSchema,
     updateOrderMetaSchema,
     courierPricingSchema,
+    customerOrdersLookupSchema,
+    customerRemoveItemSchema,
+    customerAddItemsBulkSchema,
     validate
 };

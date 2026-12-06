@@ -4,6 +4,8 @@ const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
 const { invalidatePattern } = require('../utils/redis-cache');
 
+const { parseStrictEntityId } = require('../utils/validation');
+
 exports.create = catchAsync(async (req, res, next) => {
     const userId = req.user.id;
     const isAdmin = req.user.user_type === 'admin';
@@ -47,11 +49,15 @@ exports.create = catchAsync(async (req, res, next) => {
 });
 
 exports.update = catchAsync(async (req, res, next) => {
+    const serviceId = parseStrictEntityId(req.params.id, ['service']);
+    if (!serviceId) {
+        throw new AppError('معرّف الصنف غير صالح', 400);
+    }
     const userId = req.user.id;
     const isAdmin = req.user.user_type === 'admin';
     const providerId = await providerRepo.getProviderIdByUserId(userId);
 
-    const updated = await serviceRepo.updateSecure(req.params.id, providerId, req.body, isAdmin);
+    const updated = await serviceRepo.updateSecure(serviceId, providerId, req.body, isAdmin);
 
     if (!updated) {
         throw new AppError('لم يتم العثور على الصنف أو لا تملك صلاحية تعديله', 404);
@@ -74,11 +80,15 @@ exports.update = catchAsync(async (req, res, next) => {
 });
 
 exports.delete = catchAsync(async (req, res, next) => {
+    const serviceId = parseStrictEntityId(req.params.id, ['service']);
+    if (!serviceId) {
+        throw new AppError('معرّف الصنف غير صالح', 400);
+    }
     const userId = req.user.id;
     const isAdmin = req.user.user_type === 'admin';
     const providerId = await providerRepo.getProviderIdByUserId(userId);
 
-    const deleted = await serviceRepo.deleteSecure(req.params.id, providerId, isAdmin);
+    const deleted = await serviceRepo.deleteSecure(serviceId, providerId, isAdmin);
 
     if (!deleted) {
         throw new AppError('لم يتم العثور على الصنف أو لا تملك صلاحية حذفه', 404);
@@ -101,10 +111,10 @@ exports.delete = catchAsync(async (req, res, next) => {
 });
 
 exports.getByProvider = catchAsync(async (req, res, next) => {
-    const { decodeEntityId } = require('../utils/obfuscate');
-    const decoded = decodeEntityId('provider', req.params.providerId);
-    if (decoded === null && isNaN(req.params.providerId)) { console.error('DECODE FAILED FOR:', req.params.providerId); return res.status(400).json({error: 'Invalid provider ID'}); }
-    const providerId = decoded || req.params.providerId;
+    const providerId = parseStrictEntityId(req.params.providerId, ['provider']);
+    if (!providerId) {
+        return res.status(400).json({ success: false, error: 'معرف مزود الخدمة غير صالح' });
+    }
     const services = await serviceRepo.getByProvider(providerId);
     const formatted = services.map(s => ({
         id: s.id.toString(),

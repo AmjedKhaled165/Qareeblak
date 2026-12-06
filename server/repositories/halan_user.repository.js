@@ -1,5 +1,7 @@
 const pool = require('../db');
 
+const SAFE_PARTNER_USER_COLS = 'id, name, username, email, phone, avatar, cash_number, instapay_account, user_type, is_available, courier_status, created_at';
+
 class HalanUserRepository {
     async assignCourier(courierId, supervisorId) {
         const check = await pool.query('SELECT 1 FROM courier_supervisors WHERE courier_id = $1 AND supervisor_id = $2', [courierId, supervisorId]);
@@ -45,7 +47,12 @@ class HalanUserRepository {
     }
 
     async getById(id) {
-        const result = await pool.query(`SELECT * FROM users WHERE id = $1 AND user_type LIKE 'partner_%'`, [id]);
+        const result = await pool.query(`SELECT ${SAFE_PARTNER_USER_COLS} FROM users WHERE id = $1 AND user_type LIKE 'partner_%'`, [id]);
+        return result.rows[0];
+    }
+
+    async getPasswordHashById(id) {
+        const result = await pool.query(`SELECT id, password FROM users WHERE id = $1 AND user_type LIKE 'partner_%'`, [id]);
         return result.rows[0];
     }
 
@@ -58,10 +65,15 @@ class HalanUserRepository {
     }
 
     async updateProfile(id, data) {
-        const fields = Object.keys(data);
+        const ALLOWED_PROFILE_COLUMNS = new Set([
+            'name', 'username', 'email', 'phone', 'avatar',
+            'cash_number', 'instapay_account', 'password'
+        ]);
+        const fields = Object.keys(data).filter((f) => ALLOWED_PROFILE_COLUMNS.has(f));
+        if (fields.length === 0) return this.getById(id);
         const setClause = fields.map((f, i) => `${f} = $${i + 1}`).join(', ');
-        const params = [...Object.values(data), id];
-        const result = await pool.query(`UPDATE users SET ${setClause} WHERE id = $${params.length} RETURNING *`, params);
+        const params = [...fields.map((f) => data[f]), id];
+        const result = await pool.query(`UPDATE users SET ${setClause} WHERE id = $${params.length} AND user_type LIKE 'partner_%' RETURNING ${SAFE_PARTNER_USER_COLS}`, params);
         return result.rows[0];
     }
 

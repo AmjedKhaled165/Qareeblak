@@ -1,9 +1,6 @@
 # syntax=docker/dockerfile:1.7
-# Install Node.js standard Alpine image (Node 25 LTS)
-FROM node:25-alpine AS builder
-
-# Install pnpm in build image
-RUN npm install -g pnpm
+# Install Node.js standard Alpine LTS image (Node 22 LTS)
+FROM node:22-alpine AS builder
 
 # Set working directory inside container
 WORKDIR /app
@@ -24,7 +21,7 @@ RUN npm ci --omit=dev
 COPY . .
 
 # Multi-stage build for a smaller production image
-FROM node:25-alpine
+FROM node:22-alpine
 
 # Set non-root user for security
 RUN addgroup -S nodeapp && adduser -S nodeuser -G nodeapp

@@ -295,22 +295,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             // 1. Qareeblak Session (Supports both JWT in localStorage and HttpOnly cookies)
             const qareeblakToken = localStorage.getItem('qareeblak_token');
             const qareeblakCookieSession = localStorage.getItem('qareeblak_cookie_session');
-            
+
             if (qareeblakToken === 'mock_google_token') {
-                // Google user with offline mock — restore from localStorage
-                const savedUser = localStorage.getItem('qareeblak_user');
-                if (savedUser) {
-                    const parsed = JSON.parse(savedUser);
-                    console.log('[AppProvider] Loaded mock user:', parsed.name);
-                    setCurrentUser(parsed);
-                    localStorage.setItem('user', JSON.stringify(parsed));
-                    return parsed;
-                }
-                return null;
+                localStorage.removeItem('qareeblak_token');
             }
 
             // Only attempt to fetch current user if we have evidence of a session
-            if (qareeblakToken || qareeblakCookieSession) {
+            if ((qareeblakToken && qareeblakToken !== 'mock_google_token') || qareeblakCookieSession) {
                 try {
                     const user = await authApi.getCurrentUser();
                     if (user && user.id) {

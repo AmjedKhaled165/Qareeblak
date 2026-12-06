@@ -28,12 +28,37 @@ logs
 tmp
 temp
 
-# Local/backup folders that should never be sent in Docker context
+# Local/backup folders, mobile apps & clutter that must never enter Docker context
 archive
 halan
 server
+flutter_app
+Qareeblak_app
+Qareeblak_Logo
+nginx
+scripts
 tmpclaude-*
 **/tmpclaude-*
+*.sql
+*.md
+*.ps1
+*.sh
+*.html
+*.txt
+*.pem
+*.key
+*.jks
+*.keystore
+*service-account*.json
+*firebase-adminsdk*.json
+fix_orders.js
+scratch*.js
+test*.js
+check*.js
+patch_modal.js
+add_courier_status.js
+add_sessions_table.js
+migrate.js
 
 # OS files
 .DS_Store

@@ -6,33 +6,38 @@ const crypto = require('crypto');
 
 // [SECURITY ROTATION] Cookies lifetimes align with JWT lifetimes
 const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN || (process.env.NODE_ENV === 'production' ? '.qareeblak.com' : undefined);
+const IS_PROD = process.env.NODE_ENV === 'production';
 
-const COOKIE_OPTIONS = {
+const BASE_COOKIE_OPTIONS = {
     httpOnly: true, // Prevents JavaScript access (Immune to XSS)
-    secure: process.env.NODE_ENV === 'production', // Only sent over HTTPS
-    sameSite: 'Lax', // Protects against some CSRF
+    secure: IS_PROD, // Only sent over HTTPS in production
+    sameSite: 'Lax', // Protects against CSRF on cross-origin form POSTs
     domain: COOKIE_DOMAIN,
+    path: '/',
+};
+
+const REFRESH_COOKIE_OPTIONS = {
+    ...BASE_COOKIE_OPTIONS,
+    path: '/api/auth',
     maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days (Refresh Token)
 };
 
 const ACCESS_COOKIE_OPTIONS = {
-    ...COOKIE_OPTIONS,
+    ...BASE_COOKIE_OPTIONS,
     maxAge: 15 * 60 * 1000 // 15 minutes (Access Token)
 };
 
 // [SECURITY] CSRF Cookie Option - MUST BE httpOnly: false for client to read and send in header
 const CSRF_COOKIE_OPTIONS = {
-    ...COOKIE_OPTIONS,
+    ...BASE_COOKIE_OPTIONS,
     httpOnly: false, // Client-side JS needs to read this for Double-Submit Pattern
-    sameSite: 'Lax', // Allow cross-subdomain for api.qareeblak.com and qareeblak.com
-    domain: COOKIE_DOMAIN,
     maxAge: 24 * 60 * 60 * 1000 // 24 hours
 };
 
 const setAuthCookies = (res, accessToken, refreshToken) => {
     const csrfToken = crypto.randomBytes(32).toString('hex');
     res.cookie('accessToken', accessToken, ACCESS_COOKIE_OPTIONS);
-    res.cookie('refreshToken', refreshToken, COOKIE_OPTIONS);
+    res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTIONS);
     res.cookie('csrfToken', csrfToken, CSRF_COOKIE_OPTIONS);
     return csrfToken;
 };
@@ -60,6 +65,7 @@ exports.register = catchAsync(async (req, res, next) => {
         success: true,
         message: 'تم التسجيل بنجاح',
         token: accessToken,
+        refreshToken,
         user: obfuscateUser(user)
     });
 });
@@ -68,7 +74,7 @@ exports.login = catchAsync(async (req, res, next) => {
     const { identifier, email, password } = req.body;
     const loginIdentifier = (identifier || email || '').trim();
 
-    const { user, accessToken, refreshToken } = await authService.loginUser(loginIdentifier, password);
+    const { user, accessToken, refreshToken } = await authService.loginUser(loginIdentifier, password, { ip: req.ip });
     setAuthCookies(res, accessToken, refreshToken);
 
     const { obfuscateUser } = require('../utils/obfuscate');
@@ -77,12 +83,20 @@ exports.login = catchAsync(async (req, res, next) => {
 
     // Trigger notification
     const io = req.app.get('io');
-    createNotification(user.id, 'تسجيل دخول جديد', 'تم تسجيل الدخول إلى حسابك بنجاح للتو. إذا لم تكن أنت، يرجى تغيير كلمة المرور.', 'system', null, io).catch(e => logger.error('Failed to create login notification:', e));
+    createNotification(
+        user.id,
+        'تم تسجيل الدخول إلى حسابك بنجاح للتو. إذا لم تكن أنت، يرجى تغيير كلمة المرور.',
+        'system',
+        null,
+        io,
+        'تسجيل دخول جديد'
+    ).catch(e => logger.error('Failed to create login notification:', e));
 
     res.status(200).json({
         success: true,
         message: 'تم تسجيل الدخول بنجاح',
         token: accessToken,
+        refreshToken,
         user: obfuscateUser(user)
     });
 });
@@ -97,6 +111,7 @@ exports.guestLogin = catchAsync(async (req, res, next) => {
         success: true,
         message: 'تم الدخول كزائر بنجاح',
         token: accessToken,
+        refreshToken,
         user: obfuscateUser(user)
     });
 });
@@ -122,17 +137,21 @@ exports.getRequests = catchAsync(async (req, res, next) => {
 
 exports.approveRequest = catchAsync(async (req, res, next) => {
     const { decodeEntityId } = require('../utils/obfuscate');
+    const adminService = require('../services/admin.service');
     const id = decodeEntityId('user', req.params.id) || req.params.id;
     await authService.approveRequest(id);
-    logger.info(`Provider request approved: ${id}`);
+    await adminService.audit(req.user.id, 'approve_provider_request', 'request', id, `Approved provider request #${id}`, null, { status: 'approved' }, req.ip);
+    logger.info({ event: 'admin_approve_provider', adminId: req.user.id, requestIdParam: id, ip: req.ip }, 'Provider request approved');
     res.status(200).json({ message: 'تم قبول الطلب بنجاح' });
 });
 
 exports.rejectRequest = catchAsync(async (req, res, next) => {
     const { decodeEntityId } = require('../utils/obfuscate');
+    const adminService = require('../services/admin.service');
     const id = decodeEntityId('user', req.params.id) || req.params.id;
     await authService.rejectRequest(id);
-    logger.info(`Provider request rejected: ${id}`);
+    await adminService.audit(req.user.id, 'reject_provider_request', 'request', id, `Rejected provider request #${id}`, null, { status: 'rejected' }, req.ip);
+    logger.info({ event: 'admin_reject_provider', adminId: req.user.id, requestIdParam: id, ip: req.ip }, 'Provider request rejected');
     res.status(200).json({ message: 'تم رفض الطلب' });
 });
 
@@ -160,11 +179,12 @@ exports.updateProfile = catchAsync(async (req, res, next) => {
         }
     }
 
+    const { obfuscateUser } = require('../utils/obfuscate');
     logger.info(`User profile updated: ${req.user.id}`);
     res.status(200).json({
         success: true,
         message: 'تم تحديث البيانات بنجاح',
-        user: updatedUser
+        user: obfuscateUser(updatedUser)
     });
 });
 
@@ -177,8 +197,8 @@ exports.forgotPassword = catchAsync(async (req, res, next) => {
 });
 
 exports.resetPassword = catchAsync(async (req, res, next) => {
-    const { token, newPassword } = req.body;
-    await authService.resetPassword(token, newPassword);
+    const { token, newPassword, email } = req.body;
+    await authService.resetPassword(token, newPassword, { email, ip: req.ip });
     res.status(200).json({
         success: true,
         message: 'تم إعادة تعيين كلمة المرور بنجاح. يمكنك الآن تسجيل الدخول.'
@@ -186,55 +206,90 @@ exports.resetPassword = catchAsync(async (req, res, next) => {
 });
 
 exports.googleSync = catchAsync(async (req, res, next) => {
-    const { name, email, googleUid, avatar, firebaseIdToken, isDevMock } = req.body;
-    if (!email || (!firebaseIdToken && !isDevMock)) {
+    const { name, email, googleUid, avatar, firebaseIdToken } = req.body;
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    if (!normalizedEmail || !firebaseIdToken) {
         return res.status(400).json({ success: false, error: 'البيانات غير مكتملة.' });
     }
 
+    let verifiedName = name;
+    let verifiedUid = googleUid;
+    let verifiedAvatar = avatar;
+
     try {
-        if (isDevMock && process.env.NODE_ENV !== 'production') {
-            logger.warn(`⚠️ [DEV MODE] Mock Google Auth for ${email}`);
-        } else {
-            const { admin } = require('../utils/firebase');
-            if (admin && admin.apps.length > 0) {
-                const decodedToken = await admin.auth().verifyIdToken(firebaseIdToken);
-                if (decodedToken.email !== email) {
-                    return res.status(401).json({ success: false, error: 'بريد غير متطابق.' });
-                }
-            } else {
-                return res.status(500).json({ success: false, error: 'خدمة جوجل غير مفعلة.' });
-            }
+        const { admin, initializeFirebase } = require('../utils/firebase');
+        if (admin.apps.length === 0) {
+            initializeFirebase();
         }
+        if (!admin || admin.apps.length === 0) {
+            return res.status(503).json({ success: false, error: 'خدمة جوجل غير مفعلة حالياً.' });
+        }
+
+        const decodedToken = await admin.auth().verifyIdToken(firebaseIdToken);
+        const decodedEmail = String(decodedToken.email || '').trim().toLowerCase();
+        if (!decodedEmail || decodedEmail !== normalizedEmail) {
+            return res.status(401).json({ success: false, error: 'بريد غير متطابق.' });
+        }
+        if (decodedToken.email_verified !== true) {
+            return res.status(401).json({ success: false, error: 'البريد الإلكتروني غير مؤكد لدى Google.' });
+        }
+        verifiedName = decodedToken.name || verifiedName;
+        verifiedUid = decodedToken.uid || verifiedUid;
+        verifiedAvatar = decodedToken.picture || verifiedAvatar;
     } catch (error) {
+        logger.warn({ event: 'google_sync_failed', ip: req.ip, errMessage: error.message }, 'Google token verification failed');
         return res.status(401).json({ success: false, error: 'فشل التحقق.' });
     }
 
-    const { user, accessToken, refreshToken } = await authService.googleSync({ name, email, googleUid, avatar });
+    const { user, accessToken, refreshToken } = await authService.googleSync({
+        name: verifiedName,
+        email: normalizedEmail,
+        googleUid: verifiedUid,
+        avatar: verifiedAvatar
+    });
     setAuthCookies(res, accessToken, refreshToken);
 
+    const { obfuscateUser } = require('../utils/obfuscate');
     res.status(200).json({
         success: true,
         message: 'تم تسجيل الدخول بنجاح',
-        user,
+        token: accessToken,
+        refreshToken,
+        user: obfuscateUser(user),
         phoneRequired: !user?.phone
     });
 });
 
-exports.logout = (req, res) => {
-    res.clearCookie('accessToken');
-    res.clearCookie('refreshToken');
-    res.clearCookie('csrfToken');
+exports.logout = async (req, res) => {
+    try {
+        const incomingRefresh = req.cookies?.refreshToken || req.body?.refreshToken;
+        const incomingAccess = req.cookies?.accessToken || req.headers.authorization?.split(' ')[1];
+        if (incomingRefresh || incomingAccess) {
+            await authService.revokeTokensOnLogout(incomingAccess, incomingRefresh);
+        }
+    } catch (_) {
+        // Logout must still clear cookies cleanly
+    }
+
+    res.clearCookie('accessToken', { ...BASE_COOKIE_OPTIONS, httpOnly: true });
+    res.clearCookie('refreshToken', { ...BASE_COOKIE_OPTIONS, httpOnly: true, path: '/api/auth' });
+    res.clearCookie('csrfToken', { ...BASE_COOKIE_OPTIONS, httpOnly: false });
     res.status(200).json({ success: true, message: 'تم تسجيل الخروج بنجاح' });
 };
 
 exports.refreshToken = catchAsync(async (req, res, next) => {
-    const tokenFromCookie = req.cookies?.refreshToken;
-    if (!tokenFromCookie) return res.status(401).json({ success: false, error: 'انتهت الجلسة' });
+    const incomingRefreshToken = req.cookies?.refreshToken || req.body?.refreshToken;
+    if (!incomingRefreshToken) return res.status(401).json({ success: false, error: 'انتهت الجلسة' });
 
-    const tokens = await authService.refreshToken(tokenFromCookie);
+    const tokens = await authService.refreshToken(incomingRefreshToken);
     setAuthCookies(res, tokens.accessToken, tokens.refreshToken);
 
-    // [SECURITY ROTATION] Return new access token in body for localStorage sync
-    res.status(200).json({ success: true, token: tokens.accessToken, accessToken: tokens.accessToken });
+    // [SECURITY ROTATION] Return new tokens in body for browser & mobile sync
+    res.status(200).json({
+        success: true,
+        token: tokens.accessToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+    });
 });
 

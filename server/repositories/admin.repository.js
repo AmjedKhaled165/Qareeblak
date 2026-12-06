@@ -63,6 +63,7 @@ class AdminRepository {
             FROM bookings
             WHERE details LIKE '%Area:%'
             GROUP BY area
+            HAVING SUBSTRING(details FROM 'Area: (.*)') IS NOT NULL
             ORDER BY weight DESC
             LIMIT 10
         `);
@@ -79,7 +80,7 @@ class AdminRepository {
         };
     }
 
-    async getOrders({ status, type, search, limit, lastId }) {
+    async getOrders({ status, type, search, limit, lastId, page = 1, dateFrom, dateTo }) {
         const params = [];
         const conditions = [];
 
@@ -96,6 +97,14 @@ class AdminRepository {
             params.push(type);
             conditions.push(`b.order_type = $${params.length}`);
         }
+        if (dateFrom) {
+            params.push(dateFrom);
+            conditions.push(`b.created_at >= $${params.length}`);
+        }
+        if (dateTo) {
+            params.push(dateTo);
+            conditions.push(`b.created_at <= $${params.length}`);
+        }
         if (search) {
             params.push(`%${search}%`);
             const idx = params.length;
@@ -104,7 +113,16 @@ class AdminRepository {
 
         const whereClause = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
 
-        params.push(Math.min(limit, 100));
+        const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 100);
+        params.push(safeLimit);
+        const limitIdx = params.length;
+
+        let offsetClause = '';
+        if (!lastId && Number(page) > 1) {
+            params.push((Number(page) - 1) * safeLimit);
+            offsetClause = `OFFSET $${params.length}`;
+        }
+
         const result = await pool.query(`
             SELECT b.id, b.status, b.price, b.created_at, b.order_type,
                 cu.name as customer_name, cu.phone as customer_phone,
@@ -114,61 +132,82 @@ class AdminRepository {
             LEFT JOIN providers pu ON b.provider_id = pu.id
             ${whereClause}
             ORDER BY b.id DESC
-            LIMIT $${params.length}
+            LIMIT $${limitIdx}
+            ${offsetClause}
         `, params);
 
         const rows = result.rows;
         return {
             records: rows,
             nextLastId: rows.length > 0 ? rows[rows.length - 1].id : null,
-            hasMore: rows.length === limit
+            hasMore: rows.length === safeLimit
         };
     }
 
-    async getUsers({ type, search, banned, limit, lastId }) {
-        const params = [];
-        const conditions = [];
+    async getUsers({ type, search, banned, limit, lastId, offset = 0 }) {
+        const filterParams = [];
+        const filterConditions = [];
 
-        // [ENTERPRISE] Keyset pagination replacing inefficient OFFSET
+        if (type) {
+            filterParams.push(type);
+            filterConditions.push(`u.user_type = $${filterParams.length}`);
+        }
+        if (banned === 'true') {
+            filterConditions.push('u.is_banned = true');
+        }
+        if (search) {
+            filterParams.push(`%${search}%`);
+            const idx = filterParams.length;
+            filterConditions.push(`(u.name ILIKE $${idx} OR u.email ILIKE $${idx} OR u.phone ILIKE $${idx})`);
+        }
+
+        const filterWhere = filterConditions.length > 0 ? 'WHERE ' + filterConditions.join(' AND ') : '';
+        const countRes = await pool.query(`SELECT COUNT(*)::int AS total FROM users u ${filterWhere}`, filterParams);
+        const total = countRes.rows[0]?.total ?? 0;
+
+        const params = [...filterParams];
+        const conditions = [...filterConditions];
+
         if (lastId) {
             params.push(lastId);
             conditions.push(`u.id < $${params.length}`);
         }
-        if (type) {
-            params.push(type);
-            conditions.push(`u.user_type = $${params.length}`);
-        }
-        if (banned === 'true') {
-            conditions.push('u.is_banned = true');
-        }
-        if (search) {
-            params.push(`%${search}%`);
-            const idx = params.length;
-            conditions.push(`(u.name ILIKE $${idx} OR u.email ILIKE $${idx} OR u.phone ILIKE $${idx})`);
-        }
 
         const whereClause = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
+        const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 100);
+        params.push(safeLimit);
+        const limitIdx = params.length;
 
-        params.push(Math.min(limit, 100));
+        let offsetClause = '';
+        if (!lastId && Number(offset) > 0) {
+            params.push(Number(offset));
+            offsetClause = `OFFSET $${params.length}`;
+        }
+
         const result = await pool.query(`
             SELECT u.id, u.name, u.email, u.phone, u.user_type, u.is_banned, u.created_at,
                    (SELECT COUNT(*) FROM bookings WHERE user_id = u.id) as total_bookings
             FROM users u
             ${whereClause}
             ORDER BY u.id DESC
-            LIMIT $${params.length}
+            LIMIT $${limitIdx}
+            ${offsetClause}
         `, params);
 
         return {
             records: result.rows,
+            total,
             nextLastId: result.rows.length > 0 ? result.rows[result.rows.length - 1].id : null,
-            hasMore: result.rows.length === limit
+            hasMore: result.rows.length === safeLimit
         };
     }
 
     async banUser(id, isBanned) {
-        // [AUDIT] In production, this should be wrapped in an audit log call in the service layer
-        await pool.query('UPDATE users SET is_banned = $1 WHERE id = $2', [isBanned, id]);
+        // [AUDIT] Bump token_version to revoke active JWTs immediately upon ban status change
+        await pool.query(
+            'UPDATE users SET is_banned = $1, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2',
+            [isBanned, id]
+        );
     }
 
     async logAction(data) {
@@ -181,40 +220,63 @@ class AdminRepository {
         );
     }
 
-    async getAuditLogs({ action, userId, limit, lastId }) {
-        const params = [];
-        const conditions = [];
+    async getAuditLogs({ action, userId, dateFrom, limit, lastId, offset = 0 }) {
+        const filterParams = [];
+        const filterConditions = [];
 
-        // [ENTERPRISE] Keyset pagination for audit logs
+        if (action) {
+            filterParams.push(action);
+            filterConditions.push(`a.action = $${filterParams.length}`);
+        }
+        if (userId) {
+            filterParams.push(userId);
+            filterConditions.push(`a.admin_id = $${filterParams.length}`);
+        }
+        if (dateFrom) {
+            filterParams.push(dateFrom);
+            filterConditions.push(`a.created_at >= $${filterParams.length}`);
+        }
+
+        const filterWhere = filterConditions.length > 0 ? 'WHERE ' + filterConditions.join(' AND ') : '';
+        const countRes = await pool.query(`SELECT COUNT(*)::int AS total FROM audit_actions a ${filterWhere}`, filterParams);
+        const total = countRes.rows[0]?.total ?? 0;
+
+        const params = [...filterParams];
+        const conditions = [...filterConditions];
+
         if (lastId) {
             params.push(lastId);
             conditions.push(`a.id < $${params.length}`);
         }
-        if (action) {
-            params.push(action);
-            conditions.push(`a.action = $${params.length}`);
-        }
-        if (userId) {
-            params.push(userId);
-            conditions.push(`a.admin_id = $${params.length}`);
-        }
 
         const whereClause = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
+        const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+        params.push(safeLimit);
+        const limitIdx = params.length;
 
-        params.push(Math.min(limit, 100));
+        let offsetClause = '';
+        if (!lastId && Number(offset) > 0) {
+            params.push(Number(offset));
+            offsetClause = `OFFSET $${params.length}`;
+        }
+
         const result = await pool.query(`
-            SELECT a.*, u.name as admin_name
+            SELECT a.id, a.admin_id, a.action, a.entity_type, a.entity_id,
+                   a.details, a.old_value, a.new_value, a.ip_address, a.created_at,
+                   u.name as admin_name
             FROM audit_actions a
             LEFT JOIN users u ON a.admin_id = u.id
             ${whereClause}
             ORDER BY a.id DESC
-            LIMIT $${params.length}
+            LIMIT $${limitIdx}
+            ${offsetClause}
         `, params);
 
         return {
             records: result.rows,
+            total,
             nextLastId: result.rows.length > 0 ? result.rows[result.rows.length - 1].id : null,
-            hasMore: result.rows.length === limit
+            hasMore: result.rows.length === safeLimit
         };
     }
 
@@ -228,7 +290,7 @@ class AdminRepository {
 
         const result = await pool.query(`
             SELECT 
-                p.id, p.name, p.category, p.phone,
+                p.id, p.id AS provider_id, p.name, p.category, p.phone,
                 COUNT(b.id) as order_count,
                 COALESCE(SUM(b.price), 0) as total_revenue,
                 MAX(b.created_at) as last_order_at
@@ -310,7 +372,7 @@ class AdminRepository {
             FROM providers p
             LEFT JOIN bookings b ON p.id = b.provider_id AND b.status = 'completed'
             WHERE p.id = $1
-            GROUP BY p.id, p.name
+            GROUP BY p.id, p.name, p.commission_rate
         `, [providerId]);
         return result.rows[0];
     }
@@ -320,15 +382,20 @@ class AdminRepository {
         try {
             await client.query('BEGIN');
 
-            // [FINANCIAL INTEGRITY] Verify payout amount does not exceed unpaid balance
-            const balanceCheck = await client.query(`
-                SELECT COALESCE(SUM(net_provider_amount), 0) as unpaid_balance
+            // [FINANCIAL INTEGRITY] Lock eligible unpaid booking rows (Postgres forbids FOR UPDATE with aggregate SUM)
+            const lockedRowsRes = await client.query(`
+                SELECT id, net_provider_amount
                 FROM bookings
                 WHERE provider_id = $1 AND status = 'completed' AND is_paid_to_provider = false
                 FOR UPDATE
             `, [providerId]);
 
-            const unpaidBalance = Number(balanceCheck.rows[0].unpaid_balance);
+            const unpaidBalance = lockedRowsRes.rows.reduce(
+                (sum, row) => sum + Number(row.net_provider_amount || 0),
+                0
+            );
+            const lockedBookingIds = lockedRowsRes.rows.map((row) => row.id);
+
             if (amount > unpaidBalance) {
                 throw new Error(`مبلغ الصرف (${amount}) يتجاوز الرصيد المتاح (${unpaidBalance}) للمقدم #${providerId}`);
             }
@@ -341,11 +408,13 @@ class AdminRepository {
 
             const payoutId = payoutResult.rows[0].id;
 
-            await client.query(`
-                UPDATE bookings 
-                SET is_paid_to_provider = true, payout_id = $1
-                WHERE provider_id = $2 AND status = 'completed' AND is_paid_to_provider = false
-            `, [payoutId, providerId]);
+            if (lockedBookingIds.length > 0) {
+                await client.query(`
+                    UPDATE bookings 
+                    SET is_paid_to_provider = true, payout_id = $1
+                    WHERE id = ANY($2)
+                `, [payoutId, lockedBookingIds]);
+            }
 
             await client.query('COMMIT');
             return payoutId;
@@ -359,7 +428,9 @@ class AdminRepository {
 
     async getPayouts(limit = 50) {
         const result = await pool.query(`
-            SELECT pay.*, p.name as provider_name 
+            SELECT pay.id, pay.provider_id, pay.amount, pay.status, pay.payout_method,
+                   pay.reference_number, pay.processed_at, pay.created_at,
+                   p.name as provider_name 
             FROM payouts pay
             JOIN providers p ON pay.provider_id = p.id
             ORDER BY pay.created_at DESC
@@ -390,18 +461,18 @@ class AdminRepository {
                 cu.phone AS customer_phone,
                 pu.name  AS provider_name,
                 pu.phone AS provider_phone,
-                do.delivery_address,
-                do.pickup_address,
-                do.courier_id,
+                dord.delivery_address,
+                dord.pickup_address,
+                dord.courier_id,
                 uc.name  AS courier_name,
                 uc.phone AS courier_phone,
-                COALESCE(do.delivery_fee, b.delivery_fee, 0) AS delivery_fee,
+                COALESCE(dord.delivery_fee, b.delivery_fee, 0) AS delivery_fee,
                 po.address_info AS parent_address_info
             FROM bookings b
             LEFT JOIN users  cu ON b.user_id    = cu.id
             LEFT JOIN providers pu ON b.provider_id = pu.id
-            LEFT JOIN delivery_orders do ON CAST(do.id AS TEXT) = CAST(b.halan_order_id AS TEXT)
-            LEFT JOIN users  uc ON do.courier_id = uc.id
+            LEFT JOIN delivery_orders dord ON CAST(dord.id AS TEXT) = CAST(b.halan_order_id AS TEXT)
+            LEFT JOIN users  uc ON dord.courier_id = uc.id
             LEFT JOIN parent_orders po ON b.parent_order_id = po.id
             WHERE b.id = $1
             LIMIT 1
@@ -537,8 +608,8 @@ class AdminRepository {
                 u.id, u.name, u.phone,
                 COALESCE(u.name, u.email) AS name_ar,
                 TRUE as is_available,
-                (SELECT COUNT(*) FROM delivery_orders do 
-                 WHERE do.courier_id = u.id AND do.status NOT IN ('delivered', 'cancelled')
+                (SELECT COUNT(*) FROM delivery_orders dord 
+                 WHERE dord.courier_id = u.id AND dord.status NOT IN ('delivered', 'cancelled')
                 ) as active_orders
             FROM users u
             WHERE u.user_type IN ('partner_courier', 'courier')

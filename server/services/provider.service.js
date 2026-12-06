@@ -14,10 +14,22 @@ class ProviderService {
         const cached = await getCache(cacheKey);
         if (cached) return cached;
 
+        const { decodeEntityId } = require('../utils/obfuscate');
+        let numericLastId;
+        if (lastId) {
+            const decodedLast = decodeEntityId('provider', String(lastId));
+            if (decodedLast !== null) {
+                numericLastId = decodedLast;
+            } else {
+                const parsed = parseInt(String(lastId), 10);
+                numericLastId = Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+            }
+        }
+
         const providersRaw = await providerRepo.getProviders({
             limit: safeLimit,
-            lastId: lastId ? parseInt(lastId, 10) : undefined,
-            lastRating: lastRating !== null ? parseFloat(lastRating) : undefined,
+            lastId: numericLastId,
+            lastRating: lastRating !== null && lastRating !== undefined ? parseFloat(lastRating) : undefined,
             category
         });
 

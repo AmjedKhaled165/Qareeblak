@@ -4,8 +4,13 @@ const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
 
 exports.getAll = catchAsync(async (req, res) => {
-    const { lastId, limit = 20 } = req.query;
-    const result = await providerService.getProviders(lastId || null, limit);
+    const { lastId, lastRating, category, limit = 20 } = req.query;
+    const result = await providerService.getProviders(
+        lastId || null,
+        limit,
+        lastRating ?? null,
+        category || null
+    );
     res.json(result);
 });
 
@@ -42,11 +47,11 @@ exports.addReview = catchAsync(async (req, res) => {
     const { rating, comment } = req.body;
     const db = require('../db');
     
-    // 🛡️ Verify that the user has an official order/booking with this provider before reviewing
+    // 🛡️ Verify that the user has an official booking with this provider before reviewing
     if (req.user && req.user.id) {
         try {
             const orderCheck = await db.query(
-                `SELECT id FROM orders WHERE (customer_id = $1 OR customer_id::text = $1::text) AND (provider_id = $2 OR provider_id::text = $2::text) LIMIT 1`,
+                `SELECT id FROM bookings WHERE user_id = $1 AND provider_id = $2 AND status NOT IN ('cancelled', 'rejected') LIMIT 1`,
                 [req.user.id, decodedId]
             );
             if (!orderCheck.rows || orderCheck.rows.length === 0) {
@@ -54,7 +59,7 @@ exports.addReview = catchAsync(async (req, res) => {
             }
         } catch (err) {
             if (err.statusCode === 403) throw err;
-            // Ignore DB column mismatch gracefully if orders table structure differs in test env
+            logger.warn(`[ProviderReview] Order verification query error: ${err.message}`);
         }
     }
 

@@ -48,7 +48,7 @@ const USER_CACHE_TTL = 60;
 // ==========================================
 // If Redis dies, 10,000 requests will hit the DB concurrently, bringing down Postgres.
 // We intercept DB fallback requests with a Circuit Breaker.
-const AUTH_USER_COLUMNS = 'id, name, email, password, user_type, phone, avatar, is_banned, token_version, cancellation_count';
+const AUTH_USER_COLUMNS = 'id, name, email, user_type, phone, avatar, is_banned, token_version, cancellation_count';
 const dbQueryBreaker = new CircuitBreaker(
     async (userId) => {
         return await db.query(
@@ -159,6 +159,13 @@ const verifyToken = async (req, res, next) => {
     }
 
     if (!token) {
+        logger.warn({
+            event: 'auth_rejected',
+            reason: 'missing_token',
+            ip: req.ip,
+            path: req.originalUrl,
+            requestId: req.id
+        }, 'Unauthenticated request blocked');
         return res.status(401).json({ error: 'غير مصرح - يرجى تسجيل الدخول' });
     }
 
@@ -184,8 +191,16 @@ const verifyToken = async (req, res, next) => {
             return res.status(403).json({ error: 'لقد تم حظر حسابك لمخالفة القوانين' });
         }
 
-        // Check for Token Revocation (Enterprise Requirement)
-        if (decoded.v !== undefined && decoded.v !== user.token_version) {
+        // Check for Token Revocation (Enterprise Requirement — require v when user.token_version exists)
+        if (user.token_version !== undefined && user.token_version !== null && decoded.v !== user.token_version) {
+            logger.warn({
+                event: 'auth_rejected',
+                reason: 'token_version_mismatch',
+                userId: user.id,
+                ip: req.ip,
+                path: req.originalUrl,
+                requestId: req.id
+            }, 'Rejected revoked JWT session');
             return res.status(401).json({ error: 'انتهت صلاحية هذه الجلسة - يرجى تسجيل الدخول من جديد (Session Revoked)' });
         }
 
@@ -206,9 +221,58 @@ const verifyToken = async (req, res, next) => {
  * Middleware to check if user has admin privileges
  */
 const isAdmin = (req, res, next) => {
-    const adminTypes = ['admin', 'owner', 'partner_owner'];
+    const adminTypes = ['admin', 'owner'];
     if (!req.user || !adminTypes.includes(req.user.user_type)) {
+        logger.warn({
+            event: 'access_denied',
+            guard: 'isAdmin',
+            userId: req.user?.id || null,
+            role: req.user?.user_type || null,
+            ip: req.ip,
+            path: req.originalUrl,
+            requestId: req.id
+        }, 'Unauthorized admin route access attempt');
         return res.status(403).json({ error: 'غير مصرح - تتطلب صلاحيات مسئول' });
+    }
+    next();
+};
+
+/**
+ * Middleware for partner-owner management endpoints that also permit platform admins
+ */
+const isPartnerOwnerOrAdmin = (req, res, next) => {
+    const allowed = ['admin', 'owner', 'partner_owner'];
+    if (!req.user || !allowed.includes(req.user.user_type)) {
+        logger.warn({
+            event: 'access_denied',
+            guard: 'isPartnerOwnerOrAdmin',
+            userId: req.user?.id || null,
+            role: req.user?.user_type || null,
+            ip: req.ip,
+            path: req.originalUrl,
+            requestId: req.id
+        }, 'Unauthorized partner-owner route access attempt');
+        return res.status(403).json({ error: 'غير مصرح - تتطلب صلاحيات المالك أو الإدارة' });
+    }
+    next();
+};
+
+/**
+ * Middleware to check if user is a Partner Supervisor, Partner Owner, Admin, or Owner
+ */
+const isSupervisorOrHigher = (req, res, next) => {
+    const allowed = ['partner_owner', 'partner_supervisor', 'supervisor', 'admin', 'owner'];
+    if (!req.user || !allowed.includes(req.user.user_type)) {
+        logger.warn({
+            event: 'access_denied',
+            guard: 'isSupervisorOrHigher',
+            userId: req.user?.id || null,
+            role: req.user?.user_type || null,
+            ip: req.ip,
+            path: req.originalUrl,
+            requestId: req.id
+        }, 'Unauthorized supervisor/owner route access attempt');
+        return res.status(403).json({ error: 'غير مصرح - تتطلب صلاحيات مشرف أو أعلى' });
     }
     next();
 };
@@ -268,7 +332,7 @@ const verifySocketToken = async (socket, next) => {
         }
 
         // Check for Token Revocation
-        if (decoded.v !== undefined && decoded.v !== user.token_version) {
+        if (user.token_version != null && decoded.v !== user.token_version) {
             return next(new Error('Authentication error: Session revoked'));
         }
 
@@ -301,7 +365,7 @@ const optionalAuth = async (req, res, next) => {
         const decoded = verifyJWT(token, 'access');
         if (decoded && decoded.type !== 'refresh') {
             const user = await getUserWithCache(decoded.id);
-            if (user && !user.is_banned) {
+            if (user && !user.is_banned && (user.token_version == null || decoded.v === user.token_version)) {
                 req.user = user;
             }
         }
@@ -313,6 +377,8 @@ module.exports = {
     verifyToken,
     optionalAuth,
     isAdmin,
+    isPartnerOwnerOrAdmin,
+    isSupervisorOrHigher,
     isProviderOrAdmin,
     isPartnerOrAdmin,
     verifySocketToken,

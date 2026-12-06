@@ -1,28 +1,37 @@
 const adminRepo = require('../repositories/admin.repository');
+const { invalidateUserCache } = require('../middleware/auth');
 const logger = require('../utils/logger');
-const bcrypt = require('bcryptjs');
+const { hashPassword } = require('../utils/password');
 
 class AdminService {
     async audit(adminId, action, entityType, entityId, details, oldValue, newValue, ip) {
         try {
             await adminRepo.logAction({ adminId, action, entityType, entityId, details, oldValue, newValue, ip });
         } catch (err) {
-            logger.error('[Audit] Failed to log action:', err.message);
+            logger.error({ err }, '[Audit] Failed to log action');
         }
     }
 
     async getOrdersWithPagination(query) {
-        const { lastId, limit = 25, status, type, search, sort = 'created_at', order = 'DESC' } = query;
+        const { lastId, page, dateFrom, dateTo, limit = 25, status, type, search, sort = 'created_at', order = 'DESC' } = query;
         const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 25, 1), 100);
+        const safePage = page ? Math.max(parseInt(page, 10) || 1, 1) : 1;
 
         const allowedSorts = ['created_at', 'price', 'id', 'status'];
         const sortCol = allowedSorts.includes(sort) ? `b.${sort}` : 'b.created_at';
         const sortOrder = order === 'ASC' ? 'ASC' : 'DESC';
 
+        const { decodeEntityId } = require('../utils/obfuscate');
+        const decodedLastId = lastId
+            ? (decodeEntityId('order', String(lastId)) || parseInt(String(lastId), 10) || null)
+            : null;
+
         return await adminRepo.getOrders({
             status, type, search, sortCol, sortOrder,
+            dateFrom, dateTo,
             limit: safeLimit,
-            lastId: lastId ? parseInt(lastId, 10) : null
+            page: safePage,
+            lastId: decodedLastId
         });
     }
 
@@ -68,9 +77,14 @@ class AdminService {
     }
 
     async resetPassword(adminId, targetUserId, newPassword, ip) {
-        const hashed = await bcrypt.hash(newPassword, 10);
-        await adminRepo.updateUser(targetUserId, { password: hashed });
-        await this.audit(adminId, 'reset_password', 'user', targetUserId, `Reset password for user #${targetUserId}`, null, null, ip);
+        const hashed = await hashPassword(newPassword);
+        const db = require('../db');
+        await db.query(
+            'UPDATE users SET password = $1, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2',
+            [hashed, targetUserId]
+        );
+        await invalidateUserCache(targetUserId);
+        await this.audit(adminId, 'reset_password', 'user', targetUserId, `Reset password and revoked sessions for user #${targetUserId}`, null, null, ip);
     }
 }
 

@@ -1,7 +1,14 @@
 const multer = require('multer');
 const path = require('path');
-const fs = require('node:fs');
+const crypto = require('crypto');
 const { mkdir } = require('node:fs/promises');
+
+const SAFE_MIME_TO_EXT = {
+    'image/jpeg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/avif': '.avif',
+};
 
 const { S3Client } = require('@aws-sdk/client-s3');
 const multerS3 = require('multer-s3');
@@ -34,9 +41,9 @@ if (process.env.CLOUDINARY_CLOUD_NAME || process.env.AZURE_CONNECTION_STRING) {
             cb(null, { fieldName: file.fieldname });
         },
         key: function (req, file, cb) {
-            const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+            const ext = SAFE_MIME_TO_EXT[file.mimetype] || '.webp';
             const folder = process.env.NODE_ENV === 'production' ? 'prod' : 'dev';
-            cb(null, `${folder}/chat/chat_${uniqueSuffix}${path.extname(file.originalname)}`);
+            cb(null, `${folder}/chat/chat_${crypto.randomUUID()}${ext}`);
         }
     });
 
@@ -58,17 +65,15 @@ if (process.env.CLOUDINARY_CLOUD_NAME || process.env.AZURE_CONNECTION_STRING) {
             cb(null, uploadDir);
         },
         filename: (req, file, cb) => {
-            const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-            cb(null, 'chat_' + uniqueSuffix + path.extname(file.originalname));
+            const ext = SAFE_MIME_TO_EXT[file.mimetype] || '.webp';
+            cb(null, `chat_${crypto.randomUUID()}${ext}`);
         }
     });
 }
 
 // File filter (strictly safe images only against XSS)
 const fileFilter = (req, file, cb) => {
-    const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/avif'];
-
-    if (allowedMimeTypes.includes(file.mimetype)) {
+    if (Object.prototype.hasOwnProperty.call(SAFE_MIME_TO_EXT, file.mimetype)) {
         cb(null, true);
     } else {
         cb(new Error('هذا النوع من الملفات غير مسموح به. مسموح فقط بـ JPG, PNG, WEBP, AVIF.'), false);

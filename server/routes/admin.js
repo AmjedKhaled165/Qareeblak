@@ -8,6 +8,7 @@ const {
     banUserSchema,
     editUserSchema,
     resetPasswordSchema,
+    createPayoutSchema,
     forceEditOrderSchema,
     reassignOrderSchema,
     forceStatusSchema
@@ -25,7 +26,7 @@ router.get('/providers-performance/:id/orders', adminController.getProviderDetai
 // Finance & Payouts (No Mercy)
 router.get('/finance/summary', adminController.getFinanceSummary);
 router.get('/finance/provider/:id', adminController.getProviderFinanceReport);
-router.post('/finance/payouts', adminController.createPayout);
+router.post('/finance/payouts', validate(createPayoutSchema), adminController.createPayout);
 router.get('/finance/payouts', adminController.getPayouts);
 
 // Orders Management

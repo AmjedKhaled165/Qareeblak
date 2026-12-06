@@ -49,11 +49,17 @@ self.addEventListener('notificationclick', function(event) {
   console.log('Notification clicked:', event.notification);
   event.notification.close();
 
-  // Get the URL from the payload
-  const urlToOpen = event.notification.data?.url || '/';
-
-  // Check if the URL is already open in a window/tab
-  const urlToFocus = new URL(urlToOpen, self.location.origin).href;
+  // Validate same-origin target before opening or focusing window
+  const rawUrl = typeof event.notification.data?.url === 'string' ? event.notification.data.url : '/';
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl, self.location.origin);
+  } catch (_) {
+    parsedUrl = new URL('/', self.location.origin);
+  }
+  const urlToFocus = parsedUrl.origin === self.location.origin
+    ? parsedUrl.href
+    : `${self.location.origin}/`;
   
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {

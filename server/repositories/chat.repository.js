@@ -3,7 +3,7 @@ const pool = require('../db');
 class ChatRepository {
     async getConsultationById(consultationId) {
         const result = await pool.query(
-            'SELECT * FROM consultations WHERE id = $1',
+            'SELECT id, customer_id, provider_id, status, order_id, created_at, updated_at FROM consultations WHERE id = $1',
             [consultationId]
         );
         return result.rows[0] || null;
@@ -145,7 +145,7 @@ class ChatRepository {
 
     async getMessageById(messageId, consultationId, messageType) {
         const result = await pool.query(
-            'SELECT * FROM chat_messages WHERE id = $1 AND consultation_id = $2 AND message_type = $3',
+            'SELECT id, consultation_id, sender_id, sender_type, message, message_type, image_url, is_read, created_at FROM chat_messages WHERE id = $1 AND consultation_id = $2 AND message_type = $3',
             [messageId, consultationId, messageType]
         );
         return result.rows[0] || null;
@@ -177,7 +177,7 @@ class ChatRepository {
         const result = await client.query(`
             INSERT INTO bookings (user_id, provider_id, service_id, user_name, service_name, provider_name, price, status, details, items, appointment_type, appointment_date)
             VALUES ($1, $2, NULL, $3, 'طلب من المحادثة', $4, $5, 'pending', $6, $7, $8, $9)
-            RETURNING *
+            RETURNING id, user_id, provider_id, service_id, user_name, service_name, provider_name, price, status, details, items, appointment_type, appointment_date, booking_date, created_at
         `, [customerId, providerId, customerName, providerName, totalPrice, details, items, appointmentType, appointmentDate]);
         return result.rows[0];
     }

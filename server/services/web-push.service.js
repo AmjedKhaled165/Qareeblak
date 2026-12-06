@@ -69,9 +69,13 @@ async function saveSubscription(userId, subscription, userAgent = null) {
 }
 
 // ── Remove Subscription ─────────────────────────────────────────────
-async function removeSubscription(endpoint) {
+async function removeSubscription(endpoint, userId = null) {
     try {
-        await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+        if (userId) {
+            await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id = $2', [endpoint, userId]);
+        } else {
+            await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+        }
         logger.info('[WebPush] Subscription removed');
         return true;
     } catch (err) {
@@ -147,7 +151,7 @@ async function sendPushToUser(userId, payload) {
         return { success: true, sent };
     } catch (err) {
         logger.error(`[WebPush] sendPushToUser error: ${err.message}`);
-        return { success: false, error: err.message };
+        return { success: false, error: 'WEB_PUSH_DISPATCH_FAILED' };
     }
 }
 
@@ -172,6 +176,9 @@ async function sendNotification(userId, title, body, data = {}) {
 
 // ── Ensure push_subscriptions table exists ──────────────────────────
 async function ensureTable() {
+    if (String(process.env.SKIP_RUNTIME_DDL || '').toLowerCase() === 'true') {
+        return;
+    }
     try {
         await db.query(`
             CREATE TABLE IF NOT EXISTS push_subscriptions (

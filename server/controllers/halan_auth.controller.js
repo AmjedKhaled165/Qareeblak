@@ -1,14 +1,16 @@
 const pool = require('../db');
-const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
+const logger = require('../utils/logger');
 const { encodeEntityId } = require('../utils/obfuscate');
+const { hashPassword, verifyPassword, needsRehash } = require('../utils/password');
+const adminService = require('../services/admin.service');
 
-const JWT_SECRET = process.env.JWT_SECRET;
+const JWT_SECRET = process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET;
 
 if (!JWT_SECRET && process.env.NODE_ENV === 'production') {
-    throw new Error('JWT_SECRET is required but not set in environment!');
+    throw new Error('JWT_ACCESS_SECRET or JWT_SECRET is required but not set in environment!');
 }
 
 async function findHalanUserByIdentifier(identifier) {
@@ -17,7 +19,9 @@ async function findHalanUserByIdentifier(identifier) {
     try {
         // Preferred path when username column exists.
         return await pool.query(
-            `SELECT * FROM users
+            `SELECT id, name, username, email, phone, avatar, cash_number, instapay_account,
+                    user_type, password, is_banned, is_available, courier_status, token_version
+             FROM users
              WHERE (
                 LOWER(username) = LOWER($1)
                 OR LOWER(email) = LOWER($1)
@@ -31,7 +35,9 @@ async function findHalanUserByIdentifier(identifier) {
         // Fallback for legacy backups where users.username does not exist.
         if (error && error.code === '42703') {
             return pool.query(
-                `SELECT *, NULL::text AS username FROM users
+                `SELECT id, name, NULL::text AS username, email, phone, avatar, cash_number, instapay_account,
+                        user_type, password, is_banned, is_available, courier_status, token_version
+                 FROM users
                  WHERE (
                     LOWER(email) = LOWER($1)
                     OR phone = $1
@@ -65,28 +71,27 @@ exports.login = catchAsync(async (req, res) => {
 
     const result = await findHalanUserByIdentifier(identifier);
 
-    if (result.rows.length === 0) throw new AppError('اسم المستخدم أو كلمة المرور غير صحيحة', 401);
+    if (result.rows.length === 0) {
+        logger.warn({ event: 'halan_login_failed', reason: 'user_not_found', ip: req.ip }, 'Failed partner login');
+        throw new AppError('اسم المستخدم أو كلمة المرور غير صحيحة', 401);
+    }
 
     const user = result.rows[0];
 
     // [SECURITY] Block banned users
     if (user.is_banned) {
+        logger.warn({ event: 'halan_login_blocked_banned', userId: user.id, ip: req.ip }, 'Banned partner login blocked');
         throw new AppError('لقد تم حظر حسابك لمخالفة القوانين', 403);
     }
 
     const rawPassword = String(user.password || '');
     const incomingPassword = password.trim();
-    const hasBcryptHash = rawPassword.startsWith('$2a$') || rawPassword.startsWith('$2b$') || rawPassword.startsWith('$2y$');
+    const validPassword = await verifyPassword(incomingPassword, rawPassword);
 
-    let validPassword = false;
-    if (hasBcryptHash) {
-        validPassword = await bcrypt.compare(incomingPassword, rawPassword);
-    } else {
-        // Legacy fallback: allow plaintext passwords once, then migrate to hash.
-        validPassword = incomingPassword === rawPassword;
+    if (!validPassword) {
+        logger.warn({ event: 'halan_login_failed', reason: 'invalid_password', userId: user.id, ip: req.ip }, 'Failed partner login');
+        throw new AppError('اسم المستخدم أو كلمة المرور غير صحيحة', 401);
     }
-
-    if (!validPassword) throw new AppError('اسم المستخدم أو كلمة المرور غير صحيحة', 401);
 
     const canonicalUserType = toCanonicalPartnerType(user.user_type);
     if (!canonicalUserType) throw new AppError('نوع الحساب غير مدعوم للدخول', 403);
@@ -94,9 +99,9 @@ exports.login = catchAsync(async (req, res) => {
     const updates = [];
     const params = [];
 
-    if (!hasBcryptHash) {
-        const migratedHash = await bcrypt.hash(incomingPassword, 10);
-        params.push(migratedHash);
+    if (needsRehash(rawPassword)) {
+        const upgradedHash = await hashPassword(incomingPassword);
+        params.push(upgradedHash);
         updates.push(`password = $${params.length}`);
     }
 
@@ -118,15 +123,16 @@ exports.login = catchAsync(async (req, res) => {
     const username = user.username || user.email || user.phone || null;
 
     const token = jwt.sign(
-        { id: user.id, role, username },
+        { id: user.id, role, type: 'access', username, v: user.token_version ?? 1 },
         JWT_SECRET,
-        { expiresIn: '100y' }
+        { expiresIn: process.env.HALAN_JWT_EXPIRES_IN || '7d' }
     );
 
     res.json({
         success: true,
         data: {
             user: {
+                display_id: user.id,
                 id: encodeEntityId('user', user.id),
                 username,
                 name_ar: user.name,
@@ -144,23 +150,43 @@ exports.login = catchAsync(async (req, res) => {
 });
 
 exports.getMe = catchAsync(async (req, res) => {
-    // req.user is already populated by verifyToken
+    // req.user is populated by verifyToken (without Halan-specific columns)
     const user = req.user;
+    let extra = {};
+    try {
+        const extraRes = await pool.query(
+            'SELECT username, cash_number, instapay_account FROM users WHERE id = $1 LIMIT 1',
+            [user.id]
+        );
+        if (extraRes.rows[0]) extra = extraRes.rows[0];
+    } catch (error) {
+        if (error && error.code === '42703') {
+            try {
+                const fallbackRes = await pool.query(
+                    'SELECT cash_number, instapay_account FROM users WHERE id = $1 LIMIT 1',
+                    [user.id]
+                );
+                if (fallbackRes.rows[0]) extra = fallbackRes.rows[0];
+            } catch (_) {}
+        }
+    }
 
     const role = user.user_type;
     const roleNormalized = String(role).replace(/^partner_/, '');
+    const username = extra.username ?? user.username ?? user.email ?? user.phone ?? null;
 
     res.json({
         success: true,
         data: {
+            display_id: user.id,
             id: encodeEntityId('user', user.id),
-            username: user.username,
+            username,
             name_ar: user.name,
             email: user.email,
             phone: user.phone,
             avatar: user.avatar,
-            cash_number: user.cash_number,
-            instapay_account: user.instapay_account,
+            cash_number: extra.cash_number ?? user.cash_number ?? null,
+            instapay_account: extra.instapay_account ?? user.instapay_account ?? null,
             role: roleNormalized,
             rawRole: role
         }
@@ -175,11 +201,11 @@ exports.registerMember = catchAsync(async (req, res) => {
     }
 
     // Auth check: Use req.user from verifyToken
-    if (req.user.user_type !== 'partner_owner' && req.user.role !== 'admin') {
+    if (!['partner_owner', 'admin', 'owner'].includes(req.user.user_type)) {
         throw new AppError('يسمح للمالك أو المدير فقط بإضافة مستخدمين', 403);
     }
 
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const hashedPassword = await hashPassword(password);
     const userType = `partner_${role}`;
 
     let result;
@@ -215,6 +241,17 @@ exports.registerMember = catchAsync(async (req, res) => {
             [newUserId, supervisorId]
         );
     }
+
+    await adminService.audit(
+        req.user.id,
+        'create_partner_member',
+        'user',
+        newUserId,
+        `Created ${userType} #${newUserId}`,
+        null,
+        { role: userType, supervisorId: supervisorId || null },
+        req.ip
+    );
 
     res.status(201).json({
         success: true,

@@ -50,16 +50,30 @@ const providerRequestSchema = z.object({
     location: z.string().min(1, 'الموقع مطلوب'),
 }).strict();
 
+const safeImageRef = z.string().max(3_000_000, 'حجم الصورة كبير جداً').refine(
+    (val) => {
+        const trimmed = val.trim();
+        return (
+            trimmed === '' ||
+            trimmed.startsWith('https://') ||
+            trimmed.startsWith('http://') ||
+            trimmed.startsWith('/') ||
+            /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
+        );
+    },
+    'رابط أو صيغة الصورة غير صالحة'
+);
+
 const updateProfileSchema = z.object({
     name: z.string().min(3).max(50).optional(),
     email: z.string().email().optional(),
-    phone: z.string().min(10).optional(),
-    avatar: z.string().optional().nullable(),
-    cover_photo: z.string().optional().nullable(),
-    coverImage: z.string().optional().nullable(),
-    category: z.string().optional().nullable(),
-    location: z.string().optional().nullable(),
-    oldPassword: z.string().optional(),
+    phone: z.string().min(10).max(20).optional(),
+    avatar: safeImageRef.optional().nullable(),
+    cover_photo: safeImageRef.optional().nullable(),
+    coverImage: safeImageRef.optional().nullable(),
+    category: z.string().max(100).optional().nullable(),
+    location: z.string().max(255).optional().nullable(),
+    oldPassword: z.string().max(128).optional(),
     newPassword: z.string()
         .min(8, 'كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل')
         .regex(/[A-Z]/, 'يجب أن تحتوي على حرف كابيتال واحد على الأقل')
@@ -74,7 +88,8 @@ const forgotPasswordSchema = z.object({
 });
 
 const resetPasswordSchema = z.object({
-    token: z.string().min(1, 'الرمز مطلوب'),
+    email: z.string().email('بريد إلكتروني غير صالح').optional(),
+    token: z.string().min(1, 'الرمز مطلوب').max(256),
     newPassword: strongPassword,
 });
 

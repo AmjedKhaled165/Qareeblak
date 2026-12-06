@@ -1,10 +1,29 @@
-const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('../db');
 const AppError = require('../utils/appError');
 const logger = require('../utils/logger');
 const { sendMail } = require('../utils/mailer');
+const {
+    hashPassword,
+    verifyPassword,
+    needsRehash,
+    hashTokenSha256,
+    verifyTokenSha256,
+} = require('../utils/password');
+
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_LOCK_SECONDS = 15 * 60;
+const OTP_MAX_ATTEMPTS = 5;
+const memoryLoginAttempts = new Map();
+
+function getLockKey(identifier) {
+    return `auth:login:lock:${hashTokenSha256(String(identifier || '').trim().toLowerCase())}`;
+}
+
+function getAttemptsKey(identifier) {
+    return `auth:login:attempts:${hashTokenSha256(String(identifier || '').trim().toLowerCase())}`;
+}
 
 // SECURITY: Use separate secrets for access vs refresh tokens
 const JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET;
@@ -20,17 +39,81 @@ const { client: redisClient } = require('../utils/redis');
 // NOTE: in-memory registrationOtps Map has been removed in favor of Redis for scalability.
 
 class AuthService {
+    async _assertNotLocked(identifier) {
+        const lockKey = getLockKey(identifier);
+        if (redisClient && redisClient.status === 'ready') {
+            try {
+                const ttl = await redisClient.ttl(lockKey);
+                if (ttl > 0) {
+                    throw new AppError('تم إيقاف محاولات الدخول مؤقتاً بسبب تكرار المحاولات الخاطئة. حاول بعد 15 دقيقة.', 429);
+                }
+            } catch (err) {
+                if (err instanceof AppError) throw err;
+            }
+        }
+        const mem = memoryLoginAttempts.get(lockKey);
+        if (mem && mem.lockedUntil > Date.now()) {
+            throw new AppError('تم إيقاف محاولات الدخول مؤقتاً بسبب تكرار المحاولات الخاطئة. حاول بعد 15 دقيقة.', 429);
+        }
+    }
+
+    async _recordFailedLogin(identifier, ip) {
+        const lockKey = getLockKey(identifier);
+        const attemptsKey = getAttemptsKey(identifier);
+        let attempts = 0;
+
+        if (redisClient && redisClient.status === 'ready') {
+            try {
+                attempts = await redisClient.incr(attemptsKey);
+                if (attempts === 1) {
+                    await redisClient.expire(attemptsKey, LOGIN_LOCK_SECONDS);
+                }
+                if (attempts >= LOGIN_MAX_ATTEMPTS) {
+                    await redisClient.set(lockKey, '1', 'EX', LOGIN_LOCK_SECONDS);
+                    logger.warn({ event: 'login_lockout', identifierHash: hashTokenSha256(identifier), ip }, 'Account temporarily locked due to failed logins');
+                }
+                return;
+            } catch (_) {}
+        }
+
+        const existing = memoryLoginAttempts.get(lockKey) || { count: 0, lockedUntil: 0, updatedAt: Date.now() };
+        if (Date.now() - existing.updatedAt > LOGIN_LOCK_SECONDS * 1000) {
+            existing.count = 0;
+        }
+        existing.count += 1;
+        existing.updatedAt = Date.now();
+        if (existing.count >= LOGIN_MAX_ATTEMPTS) {
+            existing.lockedUntil = Date.now() + LOGIN_LOCK_SECONDS * 1000;
+            logger.warn({ event: 'login_lockout', identifierHash: hashTokenSha256(identifier), ip }, 'Account temporarily locked (in-memory)');
+        }
+        if (memoryLoginAttempts.size > 5000) memoryLoginAttempts.clear();
+        memoryLoginAttempts.set(lockKey, existing);
+    }
+
+    async _clearFailedLogin(identifier) {
+        const lockKey = getLockKey(identifier);
+        const attemptsKey = getAttemptsKey(identifier);
+        memoryLoginAttempts.delete(lockKey);
+        if (redisClient && redisClient.status === 'ready') {
+            try {
+                await redisClient.del(lockKey, attemptsKey);
+            } catch (_) {}
+        }
+    }
+
     generateTokens(user, isGuest = false) {
+        const jti = crypto.randomUUID();
         // [SECURITY ROTATION] Access tokens: 15 minutes
         const accessToken = jwt.sign(
-            { id: user.id, email: user.email, type: user.user_type, isGuest, v: user.token_version || 1 },
+            { id: user.id, email: user.email, type: user.user_type, isGuest, v: user.token_version || 1, jti },
             JWT_ACCESS_SECRET,
             { expiresIn: '15m' }
         );
 
         // [SECURITY ROTATION] Refresh tokens: 7 days
+        const refreshJti = crypto.randomUUID();
         const refreshToken = jwt.sign(
-            { id: user.id, email: user.email, type: 'refresh', v: user.token_version || 1 },
+            { id: user.id, email: user.email, type: 'refresh', v: user.token_version || 1, jti: refreshJti },
             JWT_REFRESH_SECRET,
             { expiresIn: '7d' }
         );
@@ -38,23 +121,25 @@ class AuthService {
         return { accessToken, refreshToken, token: accessToken };
     }
 
-    async sendRegisterOtp(email) {
-        const existingUser = await db.query('SELECT id FROM users WHERE email = $1', [email]);
+    async sendRegisterOtp(rawEmail) {
+        const email = String(rawEmail || '').trim().toLowerCase();
+        const existingUser = await db.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [email]);
         if (existingUser.rows.length > 0) {
             throw new AppError('البريد الإلكتروني مسجل مسبقاً', 400);
         }
 
-        // Generate secure 6-digit OTP code
+        // Generate secure 6-digit OTP code and store ONLY its SHA-256 hash
         const otpCode = crypto.randomInt(100000, 1000000).toString();
+        const otpHash = hashTokenSha256(otpCode);
 
-        // Store OTP in Redis (High Reliability)
         const otpKey = `otp:reg:${email}`;
+        const otpAttemptsKey = `otp:reg:attempts:${email}`;
         if (redisClient && redisClient.status === 'ready') {
             try {
-                await redisClient.set(otpKey, otpCode, 'EX', 600); // Expires in 10 minutes
+                await redisClient.set(otpKey, otpHash, 'EX', 600); // Expires in 10 minutes
+                await redisClient.del(otpAttemptsKey);
             } catch (redisErr) {
                 logger.error(`Failed to store OTP in Redis for ${email}: ${redisErr.message}`);
-                // Fallback: we cannot reliably store OTP, so we should warn but for now let it fail to be safe
                 throw new AppError('فشل نظام أكواد التحقق، يرجى المحاولة لاحقاً', 500);
             }
         } else {
@@ -81,34 +166,35 @@ class AuthService {
                                 <p style="color: #64748b; font-size: 15px; margin-top: 35px; line-height: 1.5;">هذا الرمز صالح لمدة <strong style="color: #4f46e5;">10 دقائق</strong> فقط.<br>إذا لم تقم بطلب هذا الرمز، يرجى تجاهل هذه الرسالة.</p>
                             </div>
                             <div style="background-color: #f8fafc; padding: 20px; color: #94a3b8; font-size: 13px; border-top: 1px solid #f1f5f9;">
-                                © ${new Date().getFullYear()} قريبلك المشاع - كل الحقوق محفوظة.
+                                © ${new Date().getFullYear()} قريبلك - كل الحقوق محفوظة.
                             </div>
                         </div>
                     </div>
                 `
             });
-            if (!sent) {
-                logger.warn(`[OTP] SMTP not configured. Mock OTP for ${email}: ${otpCode}`);
+            if (!sent && process.env.NODE_ENV === 'development') {
+                logger.warn(`[DEV OTP] SMTP not configured. Dev OTP for ${email}: ${otpCode}`);
             }
         } catch (error) {
-            logger.error(`[OTP] Failed to send registration email: ${error.message}`);
-            logger.warn(`[OTP] Fallback — Mock OTP for ${email}: ${otpCode}`);
+            logger.error({ err: error }, `[OTP] Failed to send registration email to ${email}`);
         }
 
         return true;
     }
 
-    async registerUser({ name, email, password, phone, otp }) {
+    async registerUser({ name, email: rawEmail, password, phone, otp }) {
+        const email = String(rawEmail || '').trim().toLowerCase();
         if (!otp) {
             throw new AppError('رمز التحقق (OTP) مطلوب لإنشاء الحساب', 400);
         }
 
         const otpKey = `otp:reg:${email}`;
-        let storedOtp;
+        const otpAttemptsKey = `otp:reg:attempts:${email}`;
+        let storedOtpHash;
 
         if (redisClient && redisClient.status === 'ready') {
             try {
-                storedOtp = await redisClient.get(otpKey);
+                storedOtpHash = await redisClient.get(otpKey);
             } catch (redisErr) {
                 logger.error(`Failed to get OTP from Redis for ${email}: ${redisErr.message}`);
                 throw new AppError('حدث خطأ في النظام، يرجى المحاولة لاحقاً', 500);
@@ -117,29 +203,36 @@ class AuthService {
             throw new AppError('نظام التحقق غير متاح حالياً، يرجى المحاولة لاحقاً', 503);
         }
 
-        if (!storedOtp) {
+        if (!storedOtpHash) {
             throw new AppError('رمز التحقق غير صحيح أو منتهي الصلاحية', 400);
         }
 
-        if (String(storedOtp) !== String(otp).trim()) {
+        if (!verifyTokenSha256(String(otp).trim(), String(storedOtpHash))) {
+            try {
+                const wrong = await redisClient.incr(otpAttemptsKey);
+                if (wrong === 1) await redisClient.expire(otpAttemptsKey, 600);
+                if (wrong >= OTP_MAX_ATTEMPTS) {
+                    await redisClient.del(otpKey, otpAttemptsKey);
+                }
+            } catch (_) {}
             throw new AppError('رمز التحقق غير صحيح', 400);
         }
 
-        // Clean up OTP after successful use
+        // Clean up OTP immediately after successful verification
         try {
-            await redisClient.del(otpKey);
+            await redisClient.del(otpKey, otpAttemptsKey);
         } catch (delErr) {
             logger.warn(`Failed to delete used OTP for ${email}: ${delErr.message}`);
         }
 
-        const existingUser = await db.query('SELECT id FROM users WHERE email = $1', [email]);
+        const existingUser = await db.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [email]);
         if (existingUser.rows.length > 0) {
             throw new AppError('البريد الإلكتروني مسجل مسبقاً', 400);
         }
 
         let result;
         try {
-            const hashedPassword = await bcrypt.hash(password, 12);
+            const hashedPassword = await hashPassword(password);
             // Force user_type to 'customer' to prevent mass assignment (privilege escalation)
             result = await db.query(
                 'INSERT INTO users (name, email, password, user_type, phone) VALUES ($1, $2, $3, $4, $5) RETURNING id, name, email, user_type, phone',
@@ -171,8 +264,10 @@ class AuthService {
         return { user, ...tokens };
     }
 
-    async loginUser(identifier, password) {
+    async loginUser(identifier, password, { ip = null } = {}) {
         const normalizedIdentifier = String(identifier || '').trim();
+        await this._assertNotLocked(normalizedIdentifier);
+
         let result;
 
         const USER_LOGIN_COLS = 'id, name, email, password, user_type, phone, avatar, is_banned, token_version, cancellation_count';
@@ -211,6 +306,8 @@ class AuthService {
         }
 
         if (result.rows.length === 0) {
+            await this._recordFailedLogin(normalizedIdentifier, ip);
+            logger.warn({ event: 'login_failed', reason: 'user_not_found', ip }, 'Failed login attempt');
             throw new AppError('بيانات الدخول غير صحيحة', 401);
         }
 
@@ -218,13 +315,27 @@ class AuthService {
 
         // Security: Prevent login for banned users
         if (user.is_banned) {
+            logger.warn({ event: 'login_blocked_banned', userId: user.id, ip }, 'Banned user attempted login');
             throw new AppError('تم حظر حسابك لمخالفة القوانين، يرجى التواصل مع الإدارة', 403);
         }
 
-        const isValidPassword = await bcrypt.compare(password, user.password);
+        const isValidPassword = await verifyPassword(password, user.password);
         if (!isValidPassword) {
-            // Anti-brute force: you could implement lockout here
+            await this._recordFailedLogin(normalizedIdentifier, ip);
+            logger.warn({ event: 'login_failed', reason: 'invalid_password', userId: user.id, ip }, 'Failed login attempt');
             throw new AppError('بيانات الدخول غير صحيحة', 401);
+        }
+
+        await this._clearFailedLogin(normalizedIdentifier);
+
+        // Transparently upgrade hashes with < 12 bcrypt rounds
+        if (needsRehash(user.password)) {
+            try {
+                const upgraded = await hashPassword(password);
+                await db.query('UPDATE users SET password = $1 WHERE id = $2', [upgraded, user.id]);
+            } catch (rehashErr) {
+                logger.warn({ err: rehashErr, userId: user.id }, 'Transparent password rehash failed');
+            }
         }
 
         const tokens = this.generateTokens(user);
@@ -247,7 +358,7 @@ class AuthService {
         const guestUuid = crypto.randomUUID();
         const email = `guest_${guestUuid.replace(/-/g, '')}@qareeblak.com`;
         const tempPassword = crypto.randomBytes(24).toString('hex'); // Secure & unguessable
-        const hashedPassword = await bcrypt.hash(tempPassword, 10); // 10 rounds OK for temp guest
+        const hashedPassword = await hashPassword(tempPassword);
         const name = `زائر ${guestUuid.slice(0, 6)}`;
 
         const result = await db.query(
@@ -261,28 +372,26 @@ class AuthService {
         return { user: { id: user.id, name: user.name, email: user.email, type: user.user_type, isGuest: true }, ...tokens };
     }
 
-    async forgotPassword(email) {
-        const userRes = await db.query('SELECT id, name FROM users WHERE email = $1', [email]);
+    async forgotPassword(rawEmail) {
+        const email = String(rawEmail || '').trim().toLowerCase();
+        const userRes = await db.query('SELECT id, name FROM users WHERE LOWER(email) = LOWER($1)', [email]);
         if (userRes.rows.length === 0) {
-            // Security: Don't reveal if email exists, just say "If it exists, check your email"
             return true;
         }
 
         const userId = userRes.rows[0].id;
         const userName = userRes.rows[0].name || 'عميلنا العزيز';
-        // SECURITY: Use crypto.randomInt for OTP — Math.random() is NOT cryptographically secure
-        const token = crypto.randomInt(100000, 999999).toString();
-        const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 minutes
+        const token = crypto.randomInt(100000, 1000000).toString();
+        const tokenHash = hashTokenSha256(token);
+        const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // Strictly <= 15 minutes
 
-        // Clean old tokens
         await db.query('DELETE FROM password_reset_tokens WHERE user_id = $1', [userId]);
 
         await db.query(
             'INSERT INTO password_reset_tokens (user_id, token, expires_at) VALUES ($1, $2, $3)',
-            [userId, token, expiresAt]
+            [userId, tokenHash, expiresAt]
         );
 
-        // Send password reset OTP via email
         try {
             const sent = await sendMail({
                 to: email,
@@ -299,57 +408,103 @@ class AuthService {
                                 <div style="background-color: #fef2f2; padding: 25px 40px; border-radius: 16px; border: 2px dashed #f87171; display: inline-block; margin: 10px 0;">
                                     <h2 style="margin: 0; color: #dc2626; font-size: 46px; letter-spacing: 16px; font-weight: 900;">${token}</h2>
                                 </div>
-                                <p style="color: #64748b; font-size: 15px; margin-top: 35px; line-height: 1.5;">هذا الرمز صالح لمدة <strong style="color: #dc2626;">30 دقيقة</strong> فقط.<br>إذا لم تقم بطلب استعادة كلمة المرور، يرجى تجاهل هذه الرسالة.</p>
+                                <p style="color: #64748b; font-size: 15px; margin-top: 35px; line-height: 1.5;">هذا الرمز صالح لمدة <strong style="color: #dc2626;">15 دقيقة</strong> فقط.<br>إذا لم تقم بطلب استعادة كلمة المرور، يرجى تجاهل هذه الرسالة.</p>
                             </div>
                             <div style="background-color: #f8fafc; padding: 20px; color: #94a3b8; font-size: 13px; border-top: 1px solid #f1f5f9;">
-                                © ${new Date().getFullYear()} قريبلك المشاع - كل الحقوق محفوظة.
+                                © ${new Date().getFullYear()} قريبلك - كل الحقوق محفوظة.
                             </div>
                         </div>
                     </div>
                 `
             });
-            if (!sent) {
-                logger.warn(`[PasswordReset] SMTP not configured. Reset OTP for user #${userId}: ${token}`);
+            if (!sent && process.env.NODE_ENV === 'development') {
+                logger.warn(`[DEV PasswordReset] SMTP not configured. Reset OTP for user #${userId}: ${token}`);
             }
         } catch (error) {
-            logger.error(`[PasswordReset] Failed to send reset email to ${email}: ${error.message}`);
-            // Log the token as emergency fallback so support can assist the user
-            logger.warn(`[PasswordReset] Emergency fallback — Reset OTP for user #${userId}: ${token}`);
+            logger.error({ err: error, userId }, '[PasswordReset] Failed to send reset email');
         }
 
-        logger.info(`[PasswordReset] OTP issued for user #${userId}`);
+        logger.info({ event: 'password_reset_issued', userId }, 'Password reset token issued');
         return true;
     }
 
-    async resetPassword(token, newPassword) {
-        const tokenRes = await db.query(
-            'SELECT user_id FROM password_reset_tokens WHERE token = $1 AND expires_at > NOW()',
-            [token]
-        );
+    async resetPassword(token, newPassword, { email = null, ip = null } = {}) {
+        const cleanToken = String(token || '').trim();
+        const tokenHash = hashTokenSha256(cleanToken);
+        const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
+        const resetAttemptKey = `auth:reset:attempts:${normalizedEmail || hashTokenSha256(ip || 'anon')}`;
 
-        if (tokenRes.rows.length === 0) {
-            throw new AppError('الرمز غير صحيح أو منتهي الصلاحية', 400);
+        if (redisClient && redisClient.status === 'ready') {
+            try {
+                const tries = Number(await redisClient.get(resetAttemptKey)) || 0;
+                if (tries >= OTP_MAX_ATTEMPTS) {
+                    throw new AppError('تم تجاوز عدد محاولات التحقق المسموح بها. يرجى طلب رمز جديد.', 429);
+                }
+            } catch (err) {
+                if (err instanceof AppError) throw err;
+            }
         }
 
-        const userId = tokenRes.rows[0].user_id;
-        const hashedPassword = await bcrypt.hash(newPassword, 12);
+        const hashedPassword = await hashPassword(newPassword);
+        const client = await db.connect();
+        let userId;
+        try {
+            await client.query('BEGIN');
 
-        // [SECURITY] Atomically update password AND invalidate all existing sessions
-        // by incrementing token_version. This ensures that even if an attacker had
-        // a stolen JWT, it becomes invalid the moment the password is changed.
-        await Promise.all([
-            db.query(
-                'UPDATE users SET password = $1, token_version = token_version + 1 WHERE id = $2',
+            let consumeRes;
+            if (normalizedEmail) {
+                consumeRes = await client.query(
+                    `DELETE FROM password_reset_tokens prt
+                     USING users u
+                     WHERE prt.user_id = u.id
+                       AND LOWER(u.email) = LOWER($1)
+                       AND prt.token = $2
+                       AND prt.expires_at > NOW()
+                     RETURNING prt.user_id`,
+                    [normalizedEmail, tokenHash]
+                );
+            } else {
+                consumeRes = await client.query(
+                    `DELETE FROM password_reset_tokens
+                     WHERE token = $1 AND expires_at > NOW()
+                     RETURNING user_id`,
+                    [tokenHash]
+                );
+            }
+
+            if (consumeRes.rows.length === 0) {
+                await client.query('ROLLBACK');
+                if (redisClient && redisClient.status === 'ready') {
+                    try {
+                        const wrong = await redisClient.incr(resetAttemptKey);
+                        if (wrong === 1) await redisClient.expire(resetAttemptKey, 900);
+                    } catch (_) {}
+                }
+                throw new AppError('الرمز غير صحيح أو منتهي الصلاحية', 400);
+            }
+
+            userId = consumeRes.rows[0].user_id;
+            await client.query('DELETE FROM password_reset_tokens WHERE user_id = $1', [userId]);
+            await client.query(
+                'UPDATE users SET password = $1, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2',
                 [hashedPassword, userId]
-            ),
-            db.query('DELETE FROM password_reset_tokens WHERE user_id = $1', [userId])
-        ]);
+            );
+            await client.query('COMMIT');
+        } catch (err) {
+            try { await client.query('ROLLBACK'); } catch (_) {}
+            throw err;
+        } finally {
+            client.release();
+        }
 
-        // Invalidate Redis session cache so the version check takes effect immediately
+        if (redisClient && redisClient.status === 'ready') {
+            try { await redisClient.del(resetAttemptKey); } catch (_) {}
+        }
+
         const { invalidateUserCache } = require('../middleware/auth');
         await invalidateUserCache(userId);
 
-        logger.info(`[PasswordReset] Password changed and all sessions revoked for user #${userId}`);
+        logger.info({ event: 'password_reset_completed', userId, ip }, 'Password changed and all sessions revoked');
         return true;
     }
 
@@ -389,15 +544,19 @@ class AuthService {
         if (newPassword) {
             if (!oldPassword) throw new AppError('يجب إدخال كلمة المرور الحالية', 400);
 
-            const isMatch = await bcrypt.compare(oldPassword, currentUser.password);
+            const isMatch = await verifyPassword(oldPassword, currentUser.password);
             if (!isMatch) throw new AppError('كلمة المرور الحالية غير صحيحة', 400);
 
-            const hashedPassword = await bcrypt.hash(newPassword, 12);
+            const hashedPassword = await hashPassword(newPassword);
             fields.push(`password = $${i++}`);
             params.push(hashedPassword);
+            fields.push(`token_version = COALESCE(token_version, 1) + 1`);
         }
 
-        if (fields.length === 0) return currentUser;
+        if (fields.length === 0) {
+            const { password: _pw, ...safeUser } = currentUser;
+            return safeUser;
+        }
 
         params.push(userId);
         const query = `UPDATE users SET ${fields.join(', ')} WHERE id = $${i} RETURNING id, name, email, phone, avatar, user_type`;
@@ -450,7 +609,7 @@ class AuthService {
             }
         }
 
-        const hashedPassword = await bcrypt.hash(password, 12);
+        const hashedPassword = await hashPassword(password);
         await db.query(
             `INSERT INTO requests (name, email, password, phone, category, location, status) 
              VALUES ($1, $2, $3, $4, $5, $6, 'pending')`,
@@ -524,41 +683,62 @@ class AuthService {
      * Never changes password of existing accounts (safe).
      */
     async googleSync({ name, email, googleUid, avatar }) {
-        // SECURITY NOTE: In production, you MUST verify the Firebase ID Token from the client
-        // using 'firebase-admin' to ensure this email actually belongs to the user.
-        // Currently, we add a safeguard: NEVER allow syncing with 'admin' accounts via this route.
-
         try {
-            // First, check if there's an existing admin account with this email
-            const checkAdmin = await db.query('SELECT user_type FROM users WHERE email = $1', [email]);
-            if (checkAdmin.rows.length > 0 && checkAdmin.rows[0].user_type === 'admin') {
-                throw new AppError('لا يمكن تسجيل الدخول بهذا الحساب عبر جوجل للأمان. يرجى استخدام كلمة المرور.', 403);
+            const normalizedEmail = String(email || '').trim().toLowerCase();
+            if (!normalizedEmail) {
+                throw new AppError('البريد الإلكتروني مطلوب لتسجيل الدخول.', 400);
             }
 
-            const bcrypt = require('bcryptjs');
-            const placeholder = await bcrypt.hash(`google_${googleUid || Date.now()}_${Math.random()}`, 10);
+            // First, block banned users & privileged/partner accounts from Google OAuth takeover
+            // Use case-insensitive lookup so existing accounts match cleanly after migrating Firebase projects.
+            const existingCheck = await db.query(
+                'SELECT id, user_type, is_banned FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+                [normalizedEmail]
+            );
 
-            // Atomic Upsert: Safe under high concurrency pressure.
-            // Only updates name/avatar if they were null, and FORCES user_type to 'customer' for new entries.
-            const query = `
-                INSERT INTO users (name, email, password, user_type, avatar)
-                VALUES ($1, $2, $3, 'customer', $4)
-                ON CONFLICT (email) 
-                DO UPDATE SET 
-                    avatar = COALESCE(users.avatar, EXCLUDED.avatar),
-                    name = COALESCE(users.name, EXCLUDED.name)
-                RETURNING id, name, email, user_type, phone, avatar;
-            `;
-            const result = await db.query(query, [
-                name || 'مستخدم جوجل',
-                email,
-                placeholder,
-                avatar || null
-            ]);
+            let user;
+            if (existingCheck.rows.length > 0) {
+                const existing = existingCheck.rows[0];
+                if (existing.is_banned) {
+                    throw new AppError('لقد تم حظر حسابك لمخالفة القوانين', 403);
+                }
+                const blockedTypes = ['admin', 'owner', 'partner_owner', 'partner_supervisor', 'partner_courier', 'courier'];
+                if (blockedTypes.includes(String(existing.user_type || '').toLowerCase())) {
+                    throw new AppError('لا يمكن تسجيل الدخول بهذا الحساب عبر جوجل للأمان. يرجى استخدام كلمة المرور.', 403);
+                }
 
-            const user = result.rows[0];
+                const updateRes = await db.query(
+                    `UPDATE users
+                     SET avatar = COALESCE(users.avatar, $1),
+                         name = COALESCE(users.name, $2)
+                     WHERE id = $3
+                     RETURNING id, name, email, user_type, phone, avatar`,
+                    [avatar || null, name || 'مستخدم جوجل', existing.id]
+                );
+                user = updateRes.rows[0];
+            } else {
+                const placeholder = await hashPassword(crypto.randomBytes(32).toString('hex'));
+
+                // Atomic Upsert: Safe under concurrency pressure.
+                const query = `
+                    INSERT INTO users (name, email, password, user_type, avatar)
+                    VALUES ($1, $2, $3, 'customer', $4)
+                    ON CONFLICT (email) 
+                    DO UPDATE SET 
+                        avatar = COALESCE(users.avatar, EXCLUDED.avatar),
+                        name = COALESCE(users.name, EXCLUDED.name)
+                    RETURNING id, name, email, user_type, phone, avatar;
+                `;
+                const result = await db.query(query, [
+                    name || 'مستخدم جوجل',
+                    normalizedEmail,
+                    placeholder,
+                    avatar || null
+                ]);
+                user = result.rows[0];
+            }
+
             const tokens = this.generateTokens(user);
-            //... returns user & token as before
 
             return {
                 user: {
@@ -586,19 +766,34 @@ class AuthService {
             const decoded = jwt.verify(refreshTokenString, JWT_REFRESH_SECRET);
             if (decoded.type !== 'refresh') throw new AppError('Invalid token type', 401);
 
+            if (decoded.jti && redisClient && redisClient.status === 'ready') {
+                try {
+                    const alreadyUsed = await redisClient.get(`auth:rt:used:${decoded.jti}`);
+                    if (alreadyUsed) {
+                        logger.warn({ event: 'refresh_token_reuse_blocked', userId: decoded.id }, 'Blocked replayed refresh token');
+                        await db.query('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1', [decoded.id]);
+                        const { invalidateUserCache } = require('../middleware/auth');
+                        await invalidateUserCache(decoded.id);
+                        throw new AppError('تم رصد محاولة إعادة استخدام جلسة قديمة. يرجى تسجيل الدخول مجدداً.', 401);
+                    }
+                    await redisClient.set(`auth:rt:used:${decoded.jti}`, '1', 'EX', 7 * 24 * 60 * 60);
+                } catch (err) {
+                    if (err instanceof AppError) throw err;
+                }
+            }
+
             const userResult = await db.query('SELECT id, email, user_type, is_banned, token_version FROM users WHERE id = $1', [decoded.id]);
             if (userResult.rows.length === 0) throw new AppError('المستخدم غير موجود', 404);
 
             const user = userResult.rows[0];
             if (user.is_banned) throw new AppError('تم حظر حسابك لمخالفة القوانين', 403);
 
-            // [SECURITY FIX] Check against token_version in DB to allow immediate revocation
-            if (decoded.v !== undefined && decoded.v !== user.token_version) {
+            // [SECURITY FIX] Strict token_version match when user.token_version exists
+            if (user.token_version !== undefined && user.token_version !== null && decoded.v !== user.token_version) {
                 throw new AppError('لقد انتهت صلاحية هذه الجلسة. يرجى تسجيل الدخول مجدداً.', 401);
             }
 
             // [SECURITY ROTATION] Issue new short-lived access token and a NEW refresh token
-            // This is the industry standard "Refresh Token Rotation" pattern.
             return this.generateTokens(user);
         } catch (err) {
             if (err instanceof AppError) throw err;
@@ -609,12 +804,29 @@ class AuthService {
         }
     }
 
+    async revokeTokensOnLogout(_accessToken, refreshTokenString) {
+        if (refreshTokenString) {
+            try {
+                const decoded = jwt.verify(refreshTokenString, JWT_REFRESH_SECRET);
+                if (decoded?.jti && redisClient && redisClient.status === 'ready') {
+                    await redisClient.set(`auth:rt:used:${decoded.jti}`, '1', 'EX', 7 * 24 * 60 * 60);
+                }
+                if (decoded?.id) {
+                    const { invalidateUserCache } = require('../middleware/auth');
+                    await invalidateUserCache(decoded.id);
+                }
+            } catch (_) {}
+        }
+    }
+
     /**
      * Invalidate all existing JWTs by incrementing the user's token_version.
      * Effectively logs out user from all devices instantly.
      */
     async logoutAllDevices(userId) {
-        await db.query('UPDATE users SET token_version = token_version + 1 WHERE id = $1', [userId]);
+        await db.query('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1', [userId]);
+        const { invalidateUserCache } = require('../middleware/auth');
+        await invalidateUserCache(userId);
         return true;
     }
 }

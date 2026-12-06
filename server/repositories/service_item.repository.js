@@ -3,6 +3,9 @@ const pool = require('../db');
 let servicesColumnsCache = null;
 
 async function ensureServicesColumns() {
+    if (String(process.env.SKIP_RUNTIME_DDL || '').toLowerCase() === 'true') {
+        return;
+    }
     await pool.query(`
         ALTER TABLE services
         ADD COLUMN IF NOT EXISTS description TEXT,

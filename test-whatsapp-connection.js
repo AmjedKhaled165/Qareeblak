@@ -8,9 +8,13 @@
 const http = require('http');
 const https = require('https');
 
+if (!process.env.EVOLUTION_API_KEY) {
+  throw new Error('EVOLUTION_API_KEY environment variable is required');
+}
+
 const config = {
   EVOLUTION_API_URL: process.env.EVOLUTION_API_URL || 'http://127.0.0.1:8080',
-  EVOLUTION_API_KEY: process.env.EVOLUTION_API_KEY || 'B03332C322B9-4DC7-8ACB-52AC13AE6E8A',
+  EVOLUTION_API_KEY: process.env.EVOLUTION_API_KEY,
   EVOLUTION_INSTANCE: process.env.EVOLUTION_INSTANCE || 'whatsappbot'
 };
 

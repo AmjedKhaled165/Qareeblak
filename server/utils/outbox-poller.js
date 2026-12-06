@@ -1,5 +1,5 @@
 const db = require('../db');
-const { maintenanceQueue } = require('./queues');
+const queues = require('./queues');
 const logger = require('./logger');
 const reconciliation = require('./reconciliation');
 
@@ -8,7 +8,8 @@ const reconciliation = require('./reconciliation');
  * Adjusts throughput based on Database Load.
  */
 async function processOutbox() {
-    // [RESILIENCE] Skip if BullMQ workers haven't initialized (Redis unavailable)
+    // [RESILIENCE] Read lazy getter dynamically (queues initialize after connectRedis())
+    const maintenanceQueue = queues.maintenanceQueue;
     if (!maintenanceQueue) {
         return;
     }
@@ -22,6 +23,7 @@ async function processOutbox() {
 
     const client = await db.connect();
     try {
+        await client.query('BEGIN');
         const result = await client.query(`
             SELECT id, event_type, payload, attempts 
             FROM outbox_events 
@@ -55,12 +57,14 @@ async function processOutbox() {
                     SET attempts = attempts + 1, 
                         status = $1,
                         last_error = $2, 
-                        next_run_at = NOW() + interval '${totalDelay} seconds'
-                    WHERE id = $3
-                `, [event.attempts + 1 >= 10 ? 'failed' : 'pending', dispatchErr.message, event.id]);
+                        next_run_at = NOW() + ($3 * interval '1 second')
+                    WHERE id = $4
+                `, [event.attempts + 1 >= 10 ? 'failed' : 'pending', dispatchErr.message, totalDelay, event.id]);
             }
         }
+        await client.query('COMMIT');
     } catch (err) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
         logger.error('[Outbox Poller] Error:', err);
     } finally {
         client.release();
@@ -72,8 +76,9 @@ async function archiveOutbox() {
     try {
         await client.query('BEGIN');
         const moveResult = await client.query(`
-            INSERT INTO outbox_archive 
-            SELECT * FROM outbox_events 
+            INSERT INTO outbox_archive (id, event_type, payload, status, attempts, last_error, next_run_at, processed_at, created_at)
+            SELECT id, event_type, payload, status, attempts, last_error, next_run_at, processed_at, created_at
+            FROM outbox_events
             WHERE status IN ('processed', 'failed') 
               AND (processed_at < NOW() - interval '7 days' OR (status = 'failed' AND created_at < NOW() - interval '30 days'))
         `);

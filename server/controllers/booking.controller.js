@@ -75,7 +75,7 @@ exports.checkout = catchAsync(async (req, res, next) => {
     }
 
     const idempotencyKey = req.headers['idempotency-key'] || null;
-    const cacheKey = `idempotency:checkout:${idempotencyKey}`;
+    const cacheKey = `idempotency:checkout:${authenticatedUser}:${idempotencyKey}`;
 
     if (idempotencyKey && redisClient?.status === 'ready') {
         const cachedResponse = await redisClient.get(cacheKey);
@@ -114,6 +114,23 @@ exports.createLegacyBooking = catchAsync(async (req, res, next) => {
     const decodedProviderId = decodeEntityId('provider', providerId) || providerId;
     const decodedServiceId = serviceId ? (decodeEntityId('service', serviceId) || serviceId) : null;
 
+    // [SECURITY] Authoritative price lookup when serviceId or matching service exists
+    let authoritativePrice = Math.max(0, Number(price) || 0);
+    if (decodedServiceId) {
+        const db = require('../db');
+        const svcRes = await db.query('SELECT price, provider_id FROM services WHERE id = $1 LIMIT 1', [decodedServiceId]);
+        if (svcRes.rows.length === 0) {
+            throw new AppError('الخدمة المحددة غير موجودة', 404);
+        }
+        const svc = svcRes.rows[0];
+        if (svc.provider_id && String(svc.provider_id) !== String(decodedProviderId)) {
+            throw new AppError('الخدمة لا تنتمي لمقدم الخدمة المحدد', 400);
+        }
+        if (Number(svc.price) > 0) {
+            authoritativePrice = Number(svc.price);
+        }
+    }
+
     const status = appointmentType === 'maintenance' ? 'pending_appointment' : 'pending';
 
     const bId = await bookingRepo.legacyCreateBooking([
@@ -123,7 +140,7 @@ exports.createLegacyBooking = catchAsync(async (req, res, next) => {
         userName, 
         serviceName, 
         providerName,
-        price, 
+        authoritativePrice, 
         details || null, 
         JSON.stringify(items || []), 
         status, 
@@ -387,7 +404,7 @@ exports.rescheduleAppointment = catchAsync(async (req, res, next) => {
         throw new AppError('غير مصرح لك بتعديل موعد هذا الحجز', 403);
     }
 
-    const cacheKey = `idempotency:reschedule:${idempotencyKey}`;
+    const cacheKey = `idempotency:reschedule:${req.user.id}:${idempotencyKey}`;
     if (idempotencyKey && redisClient?.status === 'ready') {
         const cachedResponse = await redisClient.get(cacheKey);
         if (cachedResponse) return res.status(200).json(JSON.parse(cachedResponse));

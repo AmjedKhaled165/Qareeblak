@@ -4,6 +4,7 @@ const catchAsync = require('../utils/catchAsync');
 const AppError = require('../utils/appError');
 const db = require('../db');
 const { obfuscateOrder, encodeEntityId, decodeEntityId } = require('../utils/obfuscate');
+const { parseStrictEntityId, clampPagination } = require('../utils/validation');
 
 function parseItems(rawItems) {
     if (!rawItems) return [];
@@ -97,25 +98,44 @@ function getAggregateTrackingStatus(statuses) {
 }
 
 exports.getCustomerOrdersPublic = catchAsync(async (req, res) => {
+    if (!req.user) {
+        throw new AppError('يرجى تسجيل الدخول لعرض الطلبات', 401);
+    }
+
     const { phone, userId: rawUserId } = req.body || {};
     const normalizedPhone = normalizeDigits(phone);
 
     const { decodeEntityId } = require('../utils/obfuscate');
     const userId = rawUserId ? (decodeEntityId('user', rawUserId) || rawUserId) : null;
 
-    if (!normalizedPhone && !userId) {
+    const privilegedRoles = ['admin', 'owner', 'partner_owner', 'partner_supervisor'];
+    const isPrivileged = privilegedRoles.includes(String(req.user.user_type || req.user.role || '').toLowerCase());
+
+    if (!isPrivileged) {
+        if (userId && String(userId) !== String(req.user.id)) {
+            throw new AppError('غير مصرح لك بعرض طلبات هذا المستخدم', 403);
+        }
+        const ownPhone = normalizeDigits(req.user.phone || '');
+        if (normalizedPhone && (!ownPhone || normalizedPhone !== ownPhone)) {
+            throw new AppError('غير مصرح لك بعرض طلبات هذا الرقم', 403);
+        }
+    }
+
+    const effectiveUserId = userId || (!isPrivileged ? req.user.id : null);
+
+    if (!normalizedPhone && !effectiveUserId) {
         throw new AppError('رقم الهاتف أو معرف المستخدم مطلوب', 400);
     }
 
     const conditions = [];
     const params = [];
 
-    if (userId) {
-        params.push(Number(userId));
+    if (effectiveUserId) {
+        params.push(Number(effectiveUserId));
         conditions.push(`b.user_id = $${params.length}`);
     }
 
-    if (normalizedPhone) {
+    if (normalizedPhone && (isPrivileged || normalizedPhone === normalizeDigits(req.user.phone || ''))) {
         params.push(normalizedPhone);
         const phoneIdx = params.length;
         conditions.push(`(
@@ -205,7 +225,18 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
     let decodedBookingId = decodeEntityId('booking', rawId);
     let decodedOrderId = decodeEntityId('order', rawId);
 
-    // Legacy: support P{id} prefix for backward compatibility
+    const isCapabilityToken = Boolean(
+        req._verifiedByTrackingCode ||
+        decodedParentId !== null ||
+        decodedBookingId !== null ||
+        decodedOrderId !== null
+    );
+
+    if (!isCapabilityToken && !req.user) {
+        throw new AppError('يرجى تسجيل الدخول أو استخدام رابط التتبع المشفر', 401);
+    }
+
+    // Legacy: support P{id} prefix for backward compatibility (requires authenticated owner/staff)
     if (decodedParentId === null && rawId.toUpperCase().startsWith('P')) {
         const legacyParentId = Number(rawId.slice(1));
         if (Number.isInteger(legacyParentId) && legacyParentId > 0) {
@@ -252,7 +283,7 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
         }
 
         const result = await db.query(
-            `SELECT b.id, b.parent_order_id, b.status,
+            `SELECT b.id, b.user_id, b.provider_id, b.parent_order_id, b.status,
                     CASE 
                         WHEN d.status IN ('pending', 'assigned') THEN COALESCE(b.status, d.status)
                         ELSE COALESCE(d.status, b.status)
@@ -283,6 +314,15 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
 
         if (result.rows.length === 0) throw new AppError('الطلب غير موجود', 404);
 
+        if (!isCapabilityToken) {
+            const staffRoles = ['admin', 'owner', 'partner_owner', 'partner_supervisor', 'partner_courier', 'courier'];
+            const isStaff = req.user && staffRoles.includes(req.user.user_type);
+            const isOwner = req.user && result.rows.some((r) => r.user_id && String(r.user_id) === String(req.user.id));
+            if (!isStaff && !isOwner) {
+                throw new AppError('غير مصرح لك بتتبع هذا الطلب', 403);
+            }
+        }
+
         const first = result.rows[0];
         const subOrders = result.rows.map((r) => ({
             id: r.id,
@@ -291,6 +331,7 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
             status: r.effective_status || r.status,
             price: Number(r.price || 0),
             items: parseItems(r.items),
+            courier_id: r.courier_id ? encodeEntityId('user', r.courier_id) : undefined,
             courier_name: r.courier_name || undefined,
             courier_phone: r.courier_phone || undefined,
             courier_cash_number: r.courier_cash_number || undefined,
@@ -315,6 +356,8 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
             created_at: first.booking_date || first.created_at,
             total_price: subOrders.reduce((sum, s) => sum + Number(s.price || 0), 0),
             is_parent: true,
+            halan_order_id: first.halan_order_id || undefined,
+            courier_id: first.courier_id || undefined,
             courier_name: first.courier_name || undefined,
             courier_phone: first.courier_phone || undefined,
             courier_cash_number: first.courier_cash_number || undefined,
@@ -328,6 +371,7 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
             display_id: entityId,
             id: encryptedId,
             order_number: encryptedId,
+            encoded_halan_order_id: first.halan_order_id ? encodeEntityId('order', first.halan_order_id) : undefined,
         };
 
         return res.status(200).json({ success: true, order: encryptedResponse });
@@ -339,7 +383,7 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
     }
 
     const result = await db.query(
-        `SELECT b.id, b.parent_order_id, b.status,
+        `SELECT b.id, b.user_id, b.provider_id, b.parent_order_id, b.status,
             CASE 
                 WHEN d.status IN ('pending', 'assigned') THEN COALESCE(b.status, d.status)
                 ELSE COALESCE(d.status, b.status)
@@ -369,6 +413,15 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
     const booking = result.rows[0];
     if (!booking) throw new AppError('الطلب غير موجود', 404);
 
+    if (!isCapabilityToken) {
+        const staffRoles = ['admin', 'owner', 'partner_owner', 'partner_supervisor', 'partner_courier', 'courier'];
+        const isStaff = req.user && staffRoles.includes(req.user.user_type);
+        const isOwner = req.user && booking.user_id && String(booking.user_id) === String(req.user.id);
+        if (!isStaff && !isOwner) {
+            throw new AppError('غير مصرح لك بتتبع هذا الطلب', 403);
+        }
+    }
+
     const order = {
         id: booking.id,
         order_number: String(booking.id),
@@ -384,6 +437,8 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
         total_price: Number(booking.price || 0),
         is_parent: false,
         provider_name: booking.provider_name,
+        halan_order_id: booking.halan_order_id || undefined,
+        courier_id: booking.courier_id || undefined,
         courier_name: booking.courier_name || undefined,
         courier_phone: booking.courier_phone || undefined,
         courier_cash_number: booking.courier_cash_number || undefined,
@@ -391,7 +446,14 @@ exports.trackOrderPublic = catchAsync(async (req, res) => {
     };
 
     const obfuscatedBooking = obfuscateOrder(order);
-    return res.status(200).json({ success: true, order: { ...obfuscatedBooking, display_id: booking.id } });
+    return res.status(200).json({
+        success: true,
+        order: {
+            ...obfuscatedBooking,
+            display_id: booking.id,
+            encoded_halan_order_id: booking.halan_order_id ? encodeEntityId('order', booking.halan_order_id) : undefined,
+        }
+    });
 });
 
 exports.trackOrderByCode = catchAsync(async (req, res) => {
@@ -428,8 +490,33 @@ exports.trackOrderByCode = catchAsync(async (req, res) => {
         req.params.id = String(deliveryId);
     }
 
+    req._verifiedByTrackingCode = true;
     return exports.trackOrderPublic(req, res);
 });
+
+async function verifyPublicOrderMutationAccess(req, deliveryOrderId) {
+    if (!deliveryOrderId) return;
+    const ownerRes = await db.query(
+        `SELECT DISTINCT uid FROM (
+            SELECT customer_id AS uid FROM delivery_orders WHERE id = $1
+            UNION
+            SELECT user_id AS uid FROM bookings WHERE halan_order_id::TEXT = CAST($1 AS TEXT)
+         ) AS owners
+         WHERE uid IS NOT NULL`,
+        [deliveryOrderId]
+    );
+    const ownerIds = ownerRes.rows.map((r) => String(r.uid));
+    if (ownerIds.length === 0) return; // Truly guest order protected by AES capability ID
+
+    if (!req.user) {
+        throw new AppError('يرجى تسجيل الدخول لتعديل هذا الطلب', 401);
+    }
+    const staffRoles = ['admin', 'owner', 'partner_owner', 'partner_supervisor'];
+    if (staffRoles.includes(req.user.user_type)) return;
+    if (!ownerIds.includes(String(req.user.id))) {
+        throw new AppError('غير مصرح لك بتعديل هذا الطلب', 403);
+    }
+}
 
 async function resolveDeliveryOrderId(rawId) {
     const { decodeEntityId } = require('../utils/obfuscate');
@@ -456,6 +543,7 @@ async function resolveDeliveryOrderId(rawId) {
 exports.customerCancel = catchAsync(async (req, res) => {
     const io = req.app.get('io');
     const id = await resolveDeliveryOrderId(req.params.id);
+    await verifyPublicOrderMutationAccess(req, id);
     const order = await deliveryService.customerCancel(id, req.body || {}, io);
     return res.status(200).json({ success: true, message: 'تم إلغاء الطلب بنجاح', order });
 });
@@ -464,6 +552,7 @@ exports.customerRemoveItem = catchAsync(async (req, res) => {
     const io = req.app.get('io');
     const { decodeEntityId } = require('../utils/obfuscate');
     const id = await resolveDeliveryOrderId(req.params.id);
+    await verifyPublicOrderMutationAccess(req, id);
     const itemIndex = Number(req.body?.itemIndex);
     
     const bookingIdHash = req.body?.bookingId;
@@ -478,6 +567,7 @@ exports.customerAddItemsBulk = catchAsync(async (req, res) => {
     const io = req.app.get('io');
     const { decodeEntityId } = require('../utils/obfuscate');
     const id = await resolveDeliveryOrderId(req.params.id);
+    await verifyPublicOrderMutationAccess(req, id);
     const { items = [], providerId: rawProviderId = null } = req.body || {};
     
     const providerId = rawProviderId ? (decodeEntityId('provider', rawProviderId) || decodeEntityId('user', rawProviderId) || rawProviderId) : null;
@@ -487,10 +577,9 @@ exports.customerAddItemsBulk = catchAsync(async (req, res) => {
 });
 
 exports.getOrders = catchAsync(async (req, res, next) => {
-    const result = await deliveryService.getOrders(req.user, req.query);
+    const { page, limit } = clampPagination(req.query, { defaultLimit: 50, maxLimit: 100 });
+    const result = await deliveryService.getOrders(req.user, { ...req.query, page, limit });
     const records = result.records || [];
-    const limit = parseInt(req.query.limit) || 50;
-    const page = parseInt(req.query.page) || 1;
     const hasMore = result.hasMore !== undefined ? result.hasMore : (records.length === limit);
 
     const obfuscated = records.map(o => obfuscateOrder(o));
@@ -528,7 +617,6 @@ exports.getOrder = catchAsync(async (req, res, next) => {
     const userId = req.user.id || req.user.userId;
     const role = req.user.role || req.user.type;
 
-    const { decodeEntityId } = require('../utils/obfuscate');
     const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
 
     const order = await deliveryRepo.getOrderByIdSecure(id, { userId, role });
@@ -576,7 +664,6 @@ exports.createOrder = catchAsync(async (req, res, next) => {
 exports.updateStatus = catchAsync(async (req, res, next) => {
     const userId = req.user.id || req.user.userId;
     const role = req.user.role || req.user.type;
-    const { decodeEntityId } = require('../utils/obfuscate');
     const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
     const io = req.app.get('io');
 
@@ -587,7 +674,6 @@ exports.updateStatus = catchAsync(async (req, res, next) => {
 exports.assignCourier = catchAsync(async (req, res, next) => {
     const userId = req.user.id || req.user.userId;
     const role = req.user.role || req.user.type;
-    const { decodeEntityId } = require('../utils/obfuscate');
     const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
     const io = req.app.get('io');
 
@@ -598,7 +684,6 @@ exports.assignCourier = catchAsync(async (req, res, next) => {
 exports.updateCourierPricing = catchAsync(async (req, res, next) => {
     const userId = req.user.id || req.user.userId;
     const role = req.user.role || req.user.type;
-    const { decodeEntityId } = require('../utils/obfuscate');
     const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
     const io = req.app.get('io');
 
@@ -609,7 +694,6 @@ exports.updateCourierPricing = catchAsync(async (req, res, next) => {
 exports.updateOrderMeta = catchAsync(async (req, res, next) => {
     const userId = req.user.id || req.user.userId;
     const role = req.user.role || req.user.type;
-    const { decodeEntityId } = require('../utils/obfuscate');
     const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
     const io = req.app.get('io');
 
@@ -618,12 +702,23 @@ exports.updateOrderMeta = catchAsync(async (req, res, next) => {
 });
 
 exports.softDelete = catchAsync(async (req, res, next) => {
-    const { decodeEntityId } = require('../utils/obfuscate');
-    const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
+    const role = String(req.user?.user_type || req.user?.role || '').toLowerCase();
+    if (!['owner', 'partner_owner', 'supervisor', 'partner_supervisor', 'admin'].includes(role)) {
+        return next(new AppError('غير مصرح لك بحذف الطلبات', 403));
+    }
+
+    const id = parseStrictEntityId(req.params.id, ['order', 'booking']);
+    if (!id) {
+        return next(new AppError('معرّف الطلب غير صالح', 400));
+    }
     
     const currentOrder = await deliveryRepo.getOrderById(id);
     if (!currentOrder) {
         return next(new AppError('الطلب غير موجود', 404));
+    }
+
+    if (role.includes('supervisor') && currentOrder.supervisor_id && String(currentOrder.supervisor_id) !== String(req.user.id)) {
+        return next(new AppError('غير مصرح لك بحذف طلب تابع لمشرف آخر', 403));
     }
 
     const normalizedSource = String(currentOrder.source || '').trim().toLowerCase();
@@ -642,8 +737,18 @@ exports.softDelete = catchAsync(async (req, res, next) => {
 
 exports.autoAssign = catchAsync(async (req, res, next) => {
     const userId = req.user.id || req.user.userId;
-    const { decodeEntityId } = require('../utils/obfuscate');
-    const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
+    const role = String(req.user?.user_type || req.user?.role || '').toLowerCase();
+    if (!['owner', 'partner_owner', 'supervisor', 'partner_supervisor', 'admin'].includes(role)) {
+        return next(new AppError('غير مصرح لك بالتعيين التلقائي للطلبات', 403));
+    }
+    const id = parseStrictEntityId(req.params.id, ['order', 'booking']);
+    if (!id) {
+        return next(new AppError('معرّف الطلب غير صالح', 400));
+    }
+    const currentOrder = await deliveryRepo.getOrderByIdSecure(id, { userId, role });
+    if (!currentOrder) {
+        return next(new AppError('الطلب غير موجود أو غير مصرح لك بالوصول إليه', 404));
+    }
     const { performAutoAssign } = require('../utils/driver-assignment');
     const io = req.app.get('io');
 
@@ -653,9 +758,14 @@ exports.autoAssign = catchAsync(async (req, res, next) => {
 
 exports.publishOrder = catchAsync(async (req, res, next) => {
     const userId = req.user.id || req.user.userId;
-    const role = req.user.role || req.user.type;
-    const { decodeEntityId } = require('../utils/obfuscate');
-    const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
+    const role = String(req.user?.user_type || req.user?.role || '').toLowerCase();
+    if (!['owner', 'partner_owner', 'supervisor', 'partner_supervisor', 'admin'].includes(role)) {
+        return next(new AppError('غير مصرح لك بنشر الطلبات', 403));
+    }
+    const id = parseStrictEntityId(req.params.id, ['order', 'booking']);
+    if (!id) {
+        return next(new AppError('معرّف الطلب غير صالح', 400));
+    }
     const io = req.app.get('io');
 
     const order = await deliveryService.publishOrder(id, userId, role, io);
@@ -663,16 +773,54 @@ exports.publishOrder = catchAsync(async (req, res, next) => {
 });
 
 exports.updateOrder = catchAsync(async (req, res, next) => {
+    const role = String(req.user?.user_type || req.user?.role || '').toLowerCase();
+    const userId = req.user.id || req.user.userId;
+    const allowedRoles = ['owner', 'partner_owner', 'supervisor', 'partner_supervisor', 'courier', 'partner_courier', 'admin'];
+    if (!allowedRoles.includes(role)) {
+        return next(new AppError('غير مصرح لك بتعديل بيانات الطلب', 403));
+    }
+    const { decodeEntityId } = require('../utils/obfuscate');
+    const parseOptUserId = (val) => {
+        if (!val) return null;
+        const decoded = decodeEntityId('user', String(val));
+        if (decoded !== null) return decoded;
+        const parsed = parseInt(String(val), 10);
+        return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+    };
+
+    const isCourier = ['courier', 'partner_courier'].includes(role);
+    if (isCourier) {
+        const forbiddenForCourier = [
+            'supervisor_id', 'supervisorId', 'source',
+            'customer_name', 'customerName', 'customer_phone', 'customerPhone',
+            'delivery_address', 'deliveryAddress', 'pickup_address', 'pickupAddress',
+            'items', 'products', 'order_type', 'orderType'
+        ];
+        if (forbiddenForCourier.some((field) => req.body[field] !== undefined)) {
+            return next(new AppError('غير مصرح للمندوب بتعديل بيانات العميل أو المنتجات', 403));
+        }
+        const incomingCourierId = req.body.courier_id !== undefined ? req.body.courier_id : req.body.courierId;
+        if (incomingCourierId !== undefined) {
+            const parsedCid = parseOptUserId(incomingCourierId);
+            if (!parsedCid || String(parsedCid) !== String(userId)) {
+                return next(new AppError('غير مصرح للمندوب بتعيين الطلب لمندوب آخر', 403));
+            }
+        }
+    }
+
     const safeData = {};
     if (req.body.status !== undefined) safeData.status = String(req.body.status);
     
     const courierId = req.body.courier_id !== undefined ? req.body.courier_id : req.body.courierId;
-    if (courierId !== undefined) safeData.courier_id = courierId ? parseInt(courierId) : null;
+    if (courierId !== undefined) safeData.courier_id = parseOptUserId(courierId);
     
     const supervisorId = req.body.supervisor_id !== undefined ? req.body.supervisor_id : req.body.supervisorId;
-    if (supervisorId !== undefined) safeData.supervisor_id = supervisorId ? parseInt(supervisorId) : null;
+    if (supervisorId !== undefined) safeData.supervisor_id = parseOptUserId(supervisorId);
     
     if (req.body.source !== undefined) safeData.source = req.body.source;
+
+    const pickupAddress = req.body.pickup_address !== undefined ? req.body.pickup_address : req.body.pickupAddress;
+    if (pickupAddress !== undefined) safeData.pickup_address = String(pickupAddress);
     
     const deliveryFee = req.body.delivery_fee !== undefined ? req.body.delivery_fee : req.body.deliveryFee;
     if (deliveryFee !== undefined) {
@@ -710,14 +858,16 @@ exports.updateOrder = catchAsync(async (req, res, next) => {
         safeData.courier_modified_at = new Date().toISOString();
     }
 
-    const { decodeEntityId } = require('../utils/obfuscate');
-    const id = decodeEntityId('order', req.params.id) || decodeEntityId('booking', req.params.id) || req.params.id;
+    const id = parseStrictEntityId(req.params.id, ['order', 'booking']);
+    if (!id) {
+        return next(new AppError('معرّف الطلب غير صالح', 400));
+    }
 
     const io = req.app.get('io');
     const updatedOrder = await deliveryService.updateOrder(
         id,
-        req.user.id || req.user.userId,
-        req.user.role || req.user.type,
+        userId,
+        role,
         safeData,
         io
     );
