@@ -117,6 +117,11 @@ client.on('reconnecting', () => {
  */
 const connectRedis = async () => {
     try {
+        if (!process.env.REDIS_URL || !process.env.REDIS_URL.trim()) {
+            _redisDisabled = true;
+            logger.info('REDIS_URL not configured — running without Redis.');
+            return false;
+        }
         if (_redisDisabled) return false;
         await client.connect();
         return true;
