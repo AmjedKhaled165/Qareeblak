@@ -1,10 +1,8 @@
-name: Aiven Redis Keep Alive
+name: Aiven Redis Keep Alive (Archived)
 
+# Archived: Upstash/Aiven external Redis is no longer used; Redis runs internally on Coolify.
 on:
-  schedule:
-    # سيتم التنفيذ كل ساعة (الدقيقة 0 من كل ساعة)
-    - cron: '0 * * * *'
-  workflow_dispatch: # هذا السطر يسمح لك بتشغيله يدوياً للتجربة
+  workflow_dispatch: # Manual trigger only if ever needed
 
 jobs:
   ping_redis:
