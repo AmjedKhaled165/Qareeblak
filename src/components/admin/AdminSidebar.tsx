@@ -18,8 +18,10 @@ import {
     Activity,
     Gift,
 } from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
+import { authApi } from "@/lib/api";
 
 interface NavItem {
     label: string;
@@ -114,10 +116,11 @@ const navSections: { title: string; items: NavItem[] }[] = [
 
 interface AdminSidebarProps {
     currentPath: string;
-    onNavigate: (path: string) => void;
+    onNavigate?: () => void;
+    onLogout?: () => void;
 }
 
-export default function AdminSidebar({ currentPath, onNavigate }: AdminSidebarProps) {
+export default function AdminSidebar({ currentPath, onNavigate, onLogout }: AdminSidebarProps) {
     const [expandedSections, setExpandedSections] = useState<Set<string>>(new Set(["📦 مركز العمليات", "👥 إدارة المستخدمين", "💰 التقارير والعمولات", "🛠️ الخدمات والمنتجات"]));
 
     const toggleSection = (label: string) => {
@@ -139,10 +142,8 @@ export default function AdminSidebar({ currentPath, onNavigate }: AdminSidebarPr
         children?.some((c) => currentPath.startsWith(c.path.split('?')[0]));
 
     const handleLogout = () => {
-        localStorage.removeItem("qareeblak_token");
-        localStorage.removeItem("halan_token");
-        localStorage.removeItem("user");
-        localStorage.removeItem("halan_user");
+        authApi.logout();
+        onLogout?.();
         window.location.href = "/login";
     };
 
@@ -195,9 +196,10 @@ export default function AdminSidebar({ currentPath, onNavigate }: AdminSidebarPr
                                         {expandedSections.has(item.label) && (
                                             <div className="mr-4 mt-0.5 space-y-0.5 border-r-2 border-slate-200 dark:border-slate-700 pr-2">
                                                 {item.children.map((child) => (
-                                                    <button
+                                                    <Link
                                                         key={child.path}
-                                                        onClick={() => onNavigate(child.path)}
+                                                        href={child.path}
+                                                        onClick={onNavigate}
                                                         className={cn(
                                                             "w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium transition-all",
                                                             isActive(child.path)
@@ -210,16 +212,17 @@ export default function AdminSidebar({ currentPath, onNavigate }: AdminSidebarPr
                                                             return <Icon className="w-3.5 h-3.5 shrink-0" />;
                                                         })() : null}
                                                         <span>{child.label}</span>
-                                                    </button>
+                                                    </Link>
                                                 ))}
                                             </div>
                                         )}
                                     </div>
                                 ) : (
                                     /* Simple link */
-                                    <button
+                                    <Link
                                         key={item.label}
-                                        onClick={() => item.path && onNavigate(item.path)}
+                                        href={item.path || "/admin"}
+                                        onClick={onNavigate}
                                         className={cn(
                                             "w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm font-medium transition-all",
                                             isActive(item.path)
@@ -242,7 +245,7 @@ export default function AdminSidebar({ currentPath, onNavigate }: AdminSidebarPr
                                                 {item.badge}
                                             </span>
                                         )}
-                                    </button>
+                                    </Link>
                                 )
                             )}
                         </div>

@@ -1,20 +1,23 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useRouter, usePathname } from "next/navigation";
+import { useState, useEffect, Suspense } from "react";
+import { usePathname } from "next/navigation";
 import AdminSidebar from "@/components/admin/AdminSidebar";
-import { Search, Bell, Menu, ShieldCheck, Lock, Key, AlertCircle, Loader2, Eye, EyeOff, ShieldAlert } from "lucide-react";
+import { Search, Bell, Menu, ShieldCheck, Key, AlertCircle, Loader2, Eye, EyeOff, ShieldAlert } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { apiCall } from "@/lib/api";
+import { apiCall, authApi } from "@/lib/api";
+
+// In-memory cache for verified admin session across client-side SPA transitions.
+// Cleared on page reload (null -> triggers GET /api/auth/me) and on logout/401.
+let verifiedAdminSession: any | null = null;
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
-    const router = useRouter();
     const pathname = usePathname();
     const [sidebarOpen, setSidebarOpen] = useState(false);
     const [globalSearch, setGlobalSearch] = useState("");
-    const [user, setUser] = useState<any>(null);
-    const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
+    const [user, setUser] = useState<any>(() => verifiedAdminSession);
+    const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(() => (verifiedAdminSession ? true : null));
 
     // Security Gate State
     const [identifier, setIdentifier] = useState("");
@@ -38,26 +41,23 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     }, [lockoutTimer]);
 
     const checkAdminAuth = async () => {
-        const token = localStorage.getItem("qareeblak_token") || localStorage.getItem("halan_token");
-        const cookieSession = localStorage.getItem("qareeblak_cookie_session");
-        const stored = localStorage.getItem("user") || localStorage.getItem("halan_user");
-
-        if (!token && !cookieSession && !stored) {
-            setIsAuthenticated(false);
-            return;
-        }
-
         const adminRoles = ["admin", "owner"];
         try {
-            // Fail-closed server-side verification (never trust localStorage alone)
-            const res = await apiCall<{ user?: any }>("/auth/me");
-            const verifiedUser = res?.user;
-            const role = verifiedUser?.user_type || verifiedUser?.type;
+            // Fail-closed server-side verification (uses both Bearer token and HttpOnly cookies)
+            const res = await apiCall<any>("/auth/me");
+            // /api/auth/me returns the user object directly, while some wrappers nest under { user }
+            const verifiedUser = res?.user ?? (res?.id ? res : null);
+            const role = String(verifiedUser?.user_type || verifiedUser?.type || "").toLowerCase();
+
             if (verifiedUser && adminRoles.includes(role)) {
+                verifiedAdminSession = verifiedUser;
                 localStorage.setItem("user", JSON.stringify(verifiedUser));
+                localStorage.setItem("qareeblak_cookie_session", "true");
                 setUser(verifiedUser);
                 setIsAuthenticated(true);
+                setAuthError(null);
             } else {
+                verifiedAdminSession = null;
                 localStorage.removeItem("qareeblak_token");
                 localStorage.removeItem("qareeblak_cookie_session");
                 localStorage.removeItem("user");
@@ -67,7 +67,14 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                     setAuthError("رفض السيرفر الجلسة: الحساب لا يملك صلاحيات مسؤول النظام.");
                 }
             }
-        } catch {
+        } catch (err: any) {
+            verifiedAdminSession = null;
+            const msg = String(err?.message || "").toLowerCase();
+            if (msg.includes("401") || msg.includes("403") || msg.includes("unauthorized") || msg.includes("تفويض")) {
+                localStorage.removeItem("qareeblak_token");
+                localStorage.removeItem("qareeblak_cookie_session");
+                localStorage.removeItem("user");
+            }
             setUser(null);
             setIsAuthenticated(false);
         }
@@ -81,17 +88,25 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         setAuthError(null);
 
         try {
-            const res = await apiCall<{ success: boolean; token?: string; user?: any; error?: string }>("/auth/login", {
+            const res = await apiCall<{ success: boolean; token?: string; user?: any; data?: { token?: string; user?: any }; error?: string }>("/auth/login", {
                 method: "POST",
                 body: JSON.stringify({ identifier, password }),
             });
 
-            if (res.success && res.token && res.user) {
-                const adminRoles = ["admin", "owner"];
-                if (adminRoles.includes(res.user.user_type) || adminRoles.includes(res.user.type)) {
-                    localStorage.setItem("qareeblak_token", res.token);
-                    localStorage.setItem("user", JSON.stringify(res.user));
-                    setUser(res.user);
+            const loggedInUser = res?.user ?? res?.data?.user;
+            const issuedToken = res?.token ?? res?.data?.token;
+            const role = String(loggedInUser?.user_type || loggedInUser?.type || "").toLowerCase();
+            const adminRoles = ["admin", "owner"];
+
+            if (res.success && loggedInUser) {
+                if (adminRoles.includes(role)) {
+                    if (issuedToken) {
+                        localStorage.setItem("qareeblak_token", issuedToken);
+                    }
+                    localStorage.setItem("qareeblak_cookie_session", "true");
+                    localStorage.setItem("user", JSON.stringify(loggedInUser));
+                    verifiedAdminSession = loggedInUser;
+                    setUser(loggedInUser);
                     setIsAuthenticated(true);
                     setFailedAttempts(0);
                 } else {
@@ -112,6 +127,13 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         } finally {
             setAuthLoading(false);
         }
+    };
+
+    const handleAdminLogout = () => {
+        verifiedAdminSession = null;
+        setUser(null);
+        setIsAuthenticated(false);
+        authApi.logout();
     };
 
     // 🔒 Security Gate Screen if not authenticated
@@ -211,7 +233,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         <div className="flex h-screen overflow-hidden bg-slate-50 dark:bg-slate-950" dir="rtl">
             {/* Desktop Sidebar */}
             <div className="hidden lg:flex lg:flex-shrink-0">
-                <AdminSidebar currentPath={pathname} onNavigate={(path) => router.push(path)} />
+                <AdminSidebar currentPath={pathname} onLogout={handleAdminLogout} />
             </div>
 
             {/* Mobile Sidebar Overlay */}
@@ -221,10 +243,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                     <div className="absolute inset-y-0 right-0 w-72">
                         <AdminSidebar
                             currentPath={pathname}
-                            onNavigate={(path) => {
-                                router.push(path);
-                                setSidebarOpen(false);
-                            }}
+                            onNavigate={() => setSidebarOpen(false)}
+                            onLogout={handleAdminLogout}
                         />
                     </div>
                 </div>
@@ -278,7 +298,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                 </header>
 
                 <main className="flex-1 overflow-y-auto p-4 lg:p-6">
-                    {children}
+                    <Suspense
+                        fallback={
+                            <div className="flex items-center justify-center p-12 text-slate-500 font-cairo">
+                                جاري تحميل الصفحة...
+                            </div>
+                        }
+                    >
+                        {children}
+                    </Suspense>
                 </main>
             </div>
         </div>

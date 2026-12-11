@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
+import Link from "next/link";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { 
@@ -278,7 +279,7 @@ function StatCard({ title, value, icon: Icon, color, subtitle }: StatCardProps) 
 
 function QuickLink({ label, icon: Icon, href }: QuickLinkProps) {
     return (
-        <a 
+        <Link 
             href={href}
             className="flex items-center justify-between p-3 rounded-lg border border-slate-100 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-all text-sm font-medium text-slate-600 dark:text-slate-400 focus-visible:ring-2 focus-visible:ring-indigo-500"
         >
@@ -287,6 +288,6 @@ function QuickLink({ label, icon: Icon, href }: QuickLinkProps) {
                 {label}
             </div>
             <ChevronLeft className="w-4 h-4" aria-hidden="true" />
-        </a>
+        </Link>
     );
 }
