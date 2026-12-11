@@ -14,6 +14,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "54198206863-2tilptfgeh8f8r91pb7i74oafqq1vi0h.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.qareeblak.app",
+            "certificate_hash": "ab5399fe949482df0d5ab5803e012db737ab0eeb"
+          }
+        },
+        {
           "client_id": "54198206863-np7ddcqmk2fii0um4mv9op87ein1fm9g.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
