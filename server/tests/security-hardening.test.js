@@ -578,3 +578,114 @@ test('parseIncomingWebhookMessage normalizes text, image, document, video, audio
     assert.equal(locMsg.longitude, 31.18368);
     assert.equal(locMsg.name, 'أسيوط');
 });
+
+// =====================================================================
+// 10. Pino & pino-http Log Redaction (Webhook Secrets & API Keys)
+// =====================================================================
+test('Pino logger and pino-http redact webhook secrets, API keys, signatures, auth headers, and cookies', () => {
+    const { Writable } = require('stream');
+    const { EventEmitter } = require('events');
+    const pinoHttp = require('pino-http');
+    const logger = require('../utils/logger');
+
+    const chunks = [];
+    const memoryStream = new Writable({
+        write(chunk, _encoding, callback) {
+            chunks.push(chunk.toString('utf8'));
+            callback();
+        },
+    });
+
+    const testLogger = logger.createLogger(memoryStream);
+    const secrets = {
+        webhookSecret: 'super_secret_webhook_val_123',
+        apikey: 'super_secret_evolution_apikey_456',
+        xApiKey: 'super_secret_x_api_key_789',
+        hmacSig: 'sha256=super_secret_hmac_abc',
+        hubSig: 'sha256=super_secret_hub_sig_def',
+        auth: 'Bearer super_secret_jwt_token_ghi',
+        cookie: 'token=super_secret_cookie_jkl',
+        setCookie: 'token=super_secret_set_cookie_mno',
+    };
+
+    testLogger.info(
+        {
+            req: {
+                method: 'POST',
+                url: '/api/whatsapp/webhook',
+                headers: {
+                    'x-webhook-secret': secrets.webhookSecret,
+                    apikey: secrets.apikey,
+                    'x-api-key': secrets.xApiKey,
+                    'x-evolution-hmac-sha256': secrets.hmacSig,
+                    'x-hub-signature-256': secrets.hubSig,
+                    authorization: secrets.auth,
+                    cookie: secrets.cookie,
+                    host: 'api.qareeblak.com',
+                },
+            },
+            res: {
+                statusCode: 200,
+                headers: {
+                    'set-cookie': [secrets.setCookie],
+                },
+            },
+        },
+        'Direct request log test'
+    );
+
+    // Also exercise pino-http inheriting the shared logger config
+    const httpMiddleware = pinoHttp({ logger: testLogger });
+    const mockReq = {
+        method: 'POST',
+        url: '/api/whatsapp/webhook',
+        headers: {
+            'x-webhook-secret': secrets.webhookSecret,
+            apikey: secrets.apikey,
+            authorization: secrets.auth,
+            host: 'api.qareeblak.com',
+        },
+        socket: { remoteAddress: '127.0.0.1' },
+    };
+    const mockRes = new EventEmitter();
+    mockRes.statusCode = 200;
+    mockRes.getHeaders = () => ({ 'set-cookie': [secrets.setCookie] });
+    mockRes.getHeader = (name) => mockRes.getHeaders()[String(name).toLowerCase()];
+
+    let nextCalled = false;
+    httpMiddleware(mockReq, mockRes, () => {
+        nextCalled = true;
+    });
+    assert.equal(nextCalled, true);
+    mockRes.emit('finish');
+
+    const output = chunks.join('');
+    assert.ok(output.includes('[Redacted]'), 'Expected [Redacted] placeholder in Pino output');
+
+    for (const [key, secretValue] of Object.entries(secrets)) {
+        assert.equal(
+            output.includes(secretValue),
+            false,
+            `Plaintext secret "${key}" leaked into Pino logs`
+        );
+    }
+
+    const lines = output.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.ok(lines.length >= 2, 'Expected both direct and pino-http log lines');
+
+    const directEntry = lines[0];
+    assert.equal(directEntry.req.headers['x-webhook-secret'], '[Redacted]');
+    assert.equal(directEntry.req.headers.apikey, '[Redacted]');
+    assert.equal(directEntry.req.headers['x-api-key'], '[Redacted]');
+    assert.equal(directEntry.req.headers['x-evolution-hmac-sha256'], '[Redacted]');
+    assert.equal(directEntry.req.headers['x-hub-signature-256'], '[Redacted]');
+    assert.equal(directEntry.req.headers.authorization, '[Redacted]');
+    assert.equal(directEntry.req.headers.cookie, '[Redacted]');
+    assert.equal(directEntry.res.headers['set-cookie'], '[Redacted]');
+
+    const httpEntry = lines[1];
+    assert.equal(httpEntry.req.headers['x-webhook-secret'], '[Redacted]');
+    assert.equal(httpEntry.req.headers.apikey, '[Redacted]');
+    assert.equal(httpEntry.req.headers.authorization, '[Redacted]');
+    assert.equal(httpEntry.res.headers['set-cookie'], '[Redacted]');
+});
