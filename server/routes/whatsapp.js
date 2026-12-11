@@ -6,6 +6,7 @@ const router = express.Router();
 const pool = require('../db');
 const logger = require('../utils/logger');
 const crypto = require('crypto');
+const { z } = require('zod');
 
 // ============ CONFIGURATION ============
 // Update these values with your Evolution API settings
@@ -155,49 +156,188 @@ ${itemsList}
     return message;
 }
 
+function getEvolutionConfig() {
+    return {
+        apiUrl: process.env.EVOLUTION_API_URL || EVOLUTION_API_URL,
+        apiKey: process.env.EVOLUTION_API_KEY || EVOLUTION_API_KEY,
+        instance: process.env.EVOLUTION_INSTANCE || EVOLUTION_INSTANCE || 'whatsappbot',
+    };
+}
+
 /**
- * Send WhatsApp message via Evolution API
+ * Shared Evolution API v2 HTTP helper with timeout & safe error handling
  */
-async function sendWhatsAppMessage(phone, message) {
-    if (!EVOLUTION_API_URL || !EVOLUTION_API_KEY) {
+async function callEvolutionApi(endpointPath, payload, { method = 'POST' } = {}) {
+    const { apiUrl, apiKey } = getEvolutionConfig();
+    if (!apiUrl || !apiKey) {
         logger.error('WhatsApp config missing: EVOLUTION_API_URL or EVOLUTION_API_KEY is not set');
         return { success: false, error: 'WhatsApp config missing' };
     }
 
-    const formattedPhone = formatWhatsAppNumber(phone);
-    if (!formattedPhone) {
-        logger.error('Invalid phone number:', phone);
-        return { success: false, error: 'Invalid phone number' };
-    }
+    const baseUrl = String(apiUrl).replace(/\/+$/, '');
+    const targetUrl = `${baseUrl}${endpointPath}`;
 
     try {
-        const targetUrl = `${EVOLUTION_API_URL}/message/sendText/${EVOLUTION_INSTANCE}`;
-        logger.info('🔗 Attempting to connect to WhatsApp API at:', targetUrl);
-        const response = await fetch(targetUrl, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'apikey': EVOLUTION_API_KEY
-            },
-            body: JSON.stringify({
-                number: formattedPhone,
-                text: message
-            })
-        });
+        const headers = { apikey: apiKey };
+        const options = {
+            method,
+            headers,
+            signal: AbortSignal.timeout(20000),
+        };
 
-        const data = await response.json();
+        if (method !== 'GET' && payload !== undefined) {
+            headers['Content-Type'] = 'application/json';
+            options.body = JSON.stringify(payload);
+        }
+
+        const response = await fetch(targetUrl, options);
+        const rawText = await response.text();
+        let data = rawText;
+        try {
+            data = rawText ? JSON.parse(rawText) : {};
+        } catch {
+            // Keep rawText if non-JSON
+        }
 
         if (response.ok) {
-            logger.info('✅ WhatsApp message sent successfully to:', formattedPhone);
             return { success: true, data };
-        } else {
-            logger.error('❌ Failed to send WhatsApp message:', data);
-            return { success: false, error: data };
         }
+
+        logger.error({ status: response.status, endpointPath }, 'Evolution API request failed');
+        return { success: false, status: response.status, error: data || response.statusText };
     } catch (error) {
-        logger.error('❌ WhatsApp API error:', error.message);
+        logger.error({ err: error, endpointPath }, 'Evolution API network error');
         return { success: false, error: error.message };
     }
+}
+
+/**
+ * Send text WhatsApp message via Evolution API v2
+ */
+async function sendTextMessage(phone, text) {
+    const formattedPhone = formatWhatsAppNumber(phone);
+    if (!formattedPhone) {
+        logger.error('Invalid phone number for sendTextMessage');
+        return { success: false, error: 'Invalid phone number' };
+    }
+    if (!text || !String(text).trim()) {
+        return { success: false, error: 'Message text is required' };
+    }
+
+    const { instance } = getEvolutionConfig();
+    const result = await callEvolutionApi(`/message/sendText/${instance}`, {
+        number: formattedPhone,
+        text: String(text),
+    });
+
+    if (result.success) {
+        logger.info({ phone: formattedPhone }, 'WhatsApp text message sent successfully');
+    }
+    return result;
+}
+
+/**
+ * Backward-compatible alias for sending WhatsApp text messages
+ */
+async function sendWhatsAppMessage(phone, message) {
+    return sendTextMessage(phone, message);
+}
+
+/**
+ * Send image, video, or document via Evolution API v2 (URL or base64)
+ */
+async function sendMediaMessage(phone, { mediatype, media, caption, fileName, mimetype } = {}) {
+    const formattedPhone = formatWhatsAppNumber(phone);
+    if (!formattedPhone) {
+        return { success: false, error: 'Invalid phone number' };
+    }
+    if (!['image', 'video', 'document'].includes(mediatype)) {
+        return { success: false, error: 'Invalid mediatype (must be image, video, or document)' };
+    }
+    if (!media || !String(media).trim()) {
+        return { success: false, error: 'Media URL or base64 is required' };
+    }
+
+    const { instance } = getEvolutionConfig();
+    const payload = {
+        number: formattedPhone,
+        mediatype,
+        media: String(media),
+    };
+    if (caption) payload.caption = String(caption);
+    if (fileName) payload.fileName = String(fileName);
+    if (mimetype) payload.mimetype = String(mimetype);
+
+    const result = await callEvolutionApi(`/message/sendMedia/${instance}`, payload);
+    if (result.success) {
+        logger.info({ phone: formattedPhone, mediatype, fileName: fileName || null }, 'WhatsApp media message sent');
+    }
+    return result;
+}
+
+/**
+ * Send WhatsApp audio / voice note via Evolution API v2
+ */
+async function sendAudioMessage(phone, audioUrlOrBase64) {
+    const formattedPhone = formatWhatsAppNumber(phone);
+    if (!formattedPhone) {
+        return { success: false, error: 'Invalid phone number' };
+    }
+    if (!audioUrlOrBase64 || !String(audioUrlOrBase64).trim()) {
+        return { success: false, error: 'Audio URL or base64 is required' };
+    }
+
+    const { instance } = getEvolutionConfig();
+    const result = await callEvolutionApi(`/message/sendWhatsAppAudio/${instance}`, {
+        number: formattedPhone,
+        audio: String(audioUrlOrBase64),
+    });
+    if (result.success) {
+        logger.info({ phone: formattedPhone }, 'WhatsApp audio message sent');
+    }
+    return result;
+}
+
+/**
+ * Send WhatsApp location pin via Evolution API v2
+ */
+async function sendLocationMessage(phone, { name, address, latitude, longitude } = {}) {
+    const formattedPhone = formatWhatsAppNumber(phone);
+    if (!formattedPhone) {
+        return { success: false, error: 'Invalid phone number' };
+    }
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return { success: false, error: 'Valid latitude and longitude are required' };
+    }
+
+    const { instance } = getEvolutionConfig();
+    const result = await callEvolutionApi(`/message/sendLocation/${instance}`, {
+        number: formattedPhone,
+        name: name ? String(name) : '',
+        address: address ? String(address) : '',
+        latitude: lat,
+        longitude: lng,
+    });
+    if (result.success) {
+        logger.info({ phone: formattedPhone }, 'WhatsApp location message sent');
+    }
+    return result;
+}
+
+/**
+ * Fallback helper to download base64 media from Evolution API v2 when webhook omits inline base64
+ */
+async function fetchMediaBase64(messageKey, { convertToMp4 = false } = {}) {
+    if (!messageKey || typeof messageKey !== 'object' || !messageKey.id) {
+        return { success: false, error: 'Valid messageKey with id is required' };
+    }
+    const { instance } = getEvolutionConfig();
+    return callEvolutionApi(`/chat/getBase64FromMediaMessage/${instance}`, {
+        message: { key: messageKey },
+        convertToMp4: Boolean(convertToMp4),
+    });
 }
 
 /**
@@ -275,11 +415,18 @@ async function sendOrderInvoice(orderId) {
     }
 }
 
-// CRIT-01: Webhook HMAC Signature Verification
-// Evolution API must be configured to sign webhooks with EVOLUTION_WEBHOOK_SECRET
+function safeConstantTimeEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// CRIT-01: Webhook Verification (HMAC-SHA256 + Evolution v2 Shared Secret Header)
 function verifyEvolutionWebhook(req) {
-    if (!EVOLUTION_WEBHOOK_SECRET) {
-        // In dev mode without secret, allow through but warn
+    const webhookSecret = process.env.EVOLUTION_WEBHOOK_SECRET;
+    if (!webhookSecret) {
         if (process.env.NODE_ENV === 'production') {
             logger.error('FATAL: EVOLUTION_WEBHOOK_SECRET not set in production. Rejecting all webhooks.');
             return false;
@@ -287,17 +434,129 @@ function verifyEvolutionWebhook(req) {
         logger.warn('[Webhook] No EVOLUTION_WEBHOOK_SECRET set — skipping signature check (dev only)');
         return true;
     }
-    const signature = req.headers['x-evolution-hmac-sha256'] || req.headers['x-hub-signature-256'];
-    if (!signature) return false;
-    const rawBody = req.rawBody ? req.rawBody : Buffer.from(JSON.stringify(req.body || {}));
-    const computed = 'sha256=' + crypto.createHmac('sha256', EVOLUTION_WEBHOOK_SECRET)
-        .update(rawBody)
-        .digest('hex');
-    try {
-        return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(computed));
-    } catch {
-        return false;
+
+    const headers = req?.headers || {};
+    const signatureRaw = headers['x-evolution-hmac-sha256'] || headers['x-hub-signature-256'];
+    if (signatureRaw) {
+        const signature = String(Array.isArray(signatureRaw) ? signatureRaw[0] : signatureRaw).trim().toLowerCase();
+        const rawBody = req.rawBody ? req.rawBody : Buffer.from(JSON.stringify(req.body || {}));
+        const digestHex = crypto.createHmac('sha256', webhookSecret)
+            .update(rawBody)
+            .digest('hex')
+            .toLowerCase();
+        return safeConstantTimeEqual(signature, `sha256=${digestHex}`) ||
+            safeConstantTimeEqual(signature, digestHex);
     }
+
+    const headerSecretRaw = headers['x-webhook-secret'] || headers['apikey'];
+    if (headerSecretRaw) {
+        const headerSecret = String(Array.isArray(headerSecretRaw) ? headerSecretRaw[0] : headerSecretRaw).trim();
+        return safeConstantTimeEqual(headerSecret, webhookSecret);
+    }
+
+    return false;
+}
+
+/**
+ * Unwrap Evolution API v2 / Baileys message envelopes and normalize all media/text/location types
+ */
+function parseIncomingWebhookMessage(data) {
+    const item = Array.isArray(data) ? (data[0] || {}) : (data || {});
+    const key = item.key || {};
+    const remoteJid = key.remoteJid || null;
+    const senderPhone = remoteJid ? String(remoteJid).split('@')[0].replace(/\D/g, '') : null;
+
+    let msg = item.message || {};
+    for (let depth = 0; depth < 4; depth += 1) {
+        if (msg.ephemeralMessage?.message) {
+            msg = msg.ephemeralMessage.message;
+        } else if (msg.viewOnceMessage?.message) {
+            msg = msg.viewOnceMessage.message;
+        } else if (msg.viewOnceMessageV2?.message) {
+            msg = msg.viewOnceMessageV2.message;
+        } else if (msg.viewOnceMessageV2Extension?.message) {
+            msg = msg.viewOnceMessageV2Extension.message;
+        } else {
+            break;
+        }
+    }
+
+    const base64 = typeof item.base64 === 'string' && item.base64.length > 0
+        ? item.base64
+        : (typeof msg.base64 === 'string' && msg.base64.length > 0 ? msg.base64 : null);
+
+    const parsed = {
+        type: 'unknown',
+        messageId: key.id || null,
+        remoteJid,
+        senderPhone,
+        fromMe: Boolean(key.fromMe),
+        pushName: item.pushName || null,
+        timestamp: item.messageTimestamp || null,
+        text: null,
+        caption: null,
+        fileName: null,
+        mimetype: null,
+        url: null,
+        ptt: false,
+        seconds: null,
+        latitude: null,
+        longitude: null,
+        name: null,
+        address: null,
+        base64,
+        hasBase64: Boolean(base64),
+        base64Length: base64 ? base64.length : 0,
+    };
+
+    if (typeof msg.conversation === 'string') {
+        parsed.type = 'text';
+        parsed.text = msg.conversation;
+    } else if (msg.extendedTextMessage) {
+        parsed.type = 'text';
+        parsed.text = msg.extendedTextMessage.text || '';
+    } else if (msg.imageMessage) {
+        parsed.type = 'image';
+        parsed.caption = msg.imageMessage.caption || null;
+        parsed.mimetype = msg.imageMessage.mimetype || null;
+        parsed.fileName = msg.imageMessage.fileName || null;
+        parsed.url = msg.imageMessage.url || null;
+    } else if (msg.documentWithCaptionMessage || msg.documentMessage) {
+        const doc = msg.documentWithCaptionMessage?.message?.documentMessage ||
+            msg.documentWithCaptionMessage?.documentMessage ||
+            msg.documentMessage ||
+            {};
+        parsed.type = 'document';
+        parsed.caption = doc.caption || null;
+        parsed.fileName = doc.fileName || doc.title || null;
+        parsed.mimetype = doc.mimetype || null;
+        parsed.url = doc.url || null;
+    } else if (msg.videoMessage) {
+        parsed.type = 'video';
+        parsed.caption = msg.videoMessage.caption || null;
+        parsed.mimetype = msg.videoMessage.mimetype || null;
+        parsed.fileName = msg.videoMessage.fileName || null;
+        parsed.url = msg.videoMessage.url || null;
+        parsed.seconds = msg.videoMessage.seconds ?? null;
+    } else if (msg.audioMessage) {
+        parsed.type = 'audio';
+        parsed.mimetype = msg.audioMessage.mimetype || null;
+        parsed.seconds = msg.audioMessage.seconds ?? null;
+        parsed.ptt = Boolean(msg.audioMessage.ptt);
+        parsed.url = msg.audioMessage.url || null;
+    } else if (msg.locationMessage || msg.liveLocationMessage) {
+        const loc = msg.locationMessage || msg.liveLocationMessage;
+        parsed.type = 'location';
+        parsed.latitude = loc.degreesLatitude ?? null;
+        parsed.longitude = loc.degreesLongitude ?? null;
+        parsed.name = loc.name || null;
+        parsed.address = loc.address || null;
+        parsed.caption = loc.caption || null;
+    } else if (item.messageType) {
+        parsed.type = String(item.messageType);
+    }
+
+    return parsed;
 }
 
 router.post('/webhook', async (req, res) => {
@@ -308,23 +567,57 @@ router.post('/webhook', async (req, res) => {
     }
 
     try {
-        const event = req.body;
+        const payload = req.body || {};
+        const normalizedEvent = String(payload.event || '')
+            .trim()
+            .toLowerCase()
+            .replace(/_/g, '.');
 
-        logger.info('📥 Received Evolution API webhook:', event.event);
+        switch (normalizedEvent) {
+            case 'messages.upsert': {
+                const items = Array.isArray(payload.data) ? payload.data : [payload.data];
+                for (const entry of items) {
+                    if (!entry) continue;
+                    const msg = parseIncomingWebhookMessage(entry);
+                    logger.info({
+                        event: normalizedEvent,
+                        type: msg.type,
+                        messageId: msg.messageId,
+                        senderPhone: msg.senderPhone,
+                        fromMe: msg.fromMe,
+                        fileName: msg.fileName,
+                        mimetype: msg.mimetype,
+                        hasBase64: msg.hasBase64,
+                        base64Length: msg.base64Length,
+                    }, 'WhatsApp incoming message parsed');
+                }
+                break;
+            }
 
-        // Handle different event types
-        switch (event.event) {
-            case 'messages.upsert':
-                // Handle incoming messages if needed
-                logger.info('New message received:', event.data?.message?.conversation);
+            case 'messages.update':
+                logger.info({
+                    event: normalizedEvent,
+                    count: Array.isArray(payload.data) ? payload.data.length : 1,
+                }, 'WhatsApp message status updated');
                 break;
 
             case 'connection.update':
-                logger.info('Connection status:', event.data?.state);
+                logger.info({
+                    event: normalizedEvent,
+                    state: payload.data?.state || null,
+                    statusReason: payload.data?.statusReason ?? null,
+                }, 'WhatsApp connection state updated');
+                break;
+
+            case 'qrcode.updated':
+                logger.info({
+                    event: normalizedEvent,
+                    hasQr: Boolean(payload.data?.qrcode || payload.data?.base64),
+                }, 'WhatsApp QR code updated');
                 break;
 
             default:
-                logger.info('Unhandled event:', event.event);
+                logger.info({ event: normalizedEvent || payload.event || 'unknown' }, 'Unhandled Evolution API event');
         }
 
         res.json({ success: true, received: true });
@@ -332,6 +625,106 @@ router.post('/webhook', async (req, res) => {
         logger.error({ err: error, requestId: req.id }, 'Webhook error');
         res.status(500).json({ success: false, error: 'تعذر معالجة إشعار الويب هوك' });
     }
+});
+
+// ============ ADMIN MESSAGING ENDPOINTS (Evolution API v2) ============
+
+const sendTextSchema = z.object({
+    phone: z.string().trim().min(7).max(30),
+    text: z.string().trim().min(1).max(4096),
+});
+
+const sendMediaSchema = z.object({
+    phone: z.string().trim().min(7).max(30),
+    mediatype: z.enum(['image', 'video', 'document']),
+    media: z.string().trim().min(1),
+    caption: z.string().max(1024).optional(),
+    fileName: z.string().max(255).optional(),
+    mimetype: z.string().max(120).optional(),
+});
+
+const sendAudioSchema = z.object({
+    phone: z.string().trim().min(7).max(30),
+    audio: z.string().trim().min(1),
+});
+
+const sendLocationSchema = z.object({
+    phone: z.string().trim().min(7).max(30),
+    latitude: z.number().finite().min(-90).max(90),
+    longitude: z.number().finite().min(-180).max(180),
+    name: z.string().max(200).optional(),
+    address: z.string().max(400).optional(),
+});
+
+const fetchMediaSchema = z.object({
+    messageKey: z.object({
+        id: z.string().trim().min(1),
+        remoteJid: z.string().optional(),
+        fromMe: z.boolean().optional(),
+    }).passthrough(),
+    convertToMp4: z.boolean().optional(),
+});
+
+router.post('/send-text', verifyToken, isAdmin, async (req, res) => {
+    const parsed = sendTextSchema.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ success: false, error: 'بيانات الرسالة النصية غير صالحة' });
+    }
+    const result = await sendTextMessage(parsed.data.phone, parsed.data.text);
+    if (!result.success) {
+        return res.status(502).json({ success: false, error: 'تعذر إرسال الرسالة عبر واتساب' });
+    }
+    res.json({ success: true, data: result.data });
+});
+
+router.post('/send-media', verifyToken, isAdmin, async (req, res) => {
+    const parsed = sendMediaSchema.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ success: false, error: 'بيانات الوسائط غير صالحة' });
+    }
+    const result = await sendMediaMessage(parsed.data.phone, parsed.data);
+    if (!result.success) {
+        return res.status(502).json({ success: false, error: 'تعذر إرسال الملف أو الصورة عبر واتساب' });
+    }
+    res.json({ success: true, data: result.data });
+});
+
+router.post('/send-audio', verifyToken, isAdmin, async (req, res) => {
+    const parsed = sendAudioSchema.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ success: false, error: 'بيانات الرسالة الصوتية غير صالحة' });
+    }
+    const result = await sendAudioMessage(parsed.data.phone, parsed.data.audio);
+    if (!result.success) {
+        return res.status(502).json({ success: false, error: 'تعذر إرسال المقطع الصوتي عبر واتساب' });
+    }
+    res.json({ success: true, data: result.data });
+});
+
+router.post('/send-location', verifyToken, isAdmin, async (req, res) => {
+    const parsed = sendLocationSchema.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ success: false, error: 'بيانات الموقع الجغرافي غير صالحة' });
+    }
+    const result = await sendLocationMessage(parsed.data.phone, parsed.data);
+    if (!result.success) {
+        return res.status(502).json({ success: false, error: 'تعذر إرسال الموقع عبر واتساب' });
+    }
+    res.json({ success: true, data: result.data });
+});
+
+router.post('/fetch-media', verifyToken, isAdmin, async (req, res) => {
+    const parsed = fetchMediaSchema.safeParse(req.body);
+    if (!parsed.success) {
+        return res.status(400).json({ success: false, error: 'معرف الرسالة غير صالح' });
+    }
+    const result = await fetchMediaBase64(parsed.data.messageKey, {
+        convertToMp4: parsed.data.convertToMp4,
+    });
+    if (!result.success) {
+        return res.status(502).json({ success: false, error: 'تعذر جلب محتوى الوسائط من واتساب' });
+    }
+    res.json({ success: true, data: result.data });
 });
 
 // ============ MANUAL TEST ENDPOINT ============
@@ -354,21 +747,22 @@ router.post('/send-invoice/:orderId', verifyToken, isAdmin, async (req, res) => 
 // ============ CHECK CONNECTION STATUS ============
 
 router.get('/status', verifyToken, isAdmin, async (req, res) => {
-    try {
-        const response = await fetch(`${EVOLUTION_API_URL}/instance/connectionState/${EVOLUTION_INSTANCE}`, {
-            headers: {
-                'apikey': EVOLUTION_API_KEY
-            }
-        });
-
-        const data = await response.json();
-        res.json({ success: true, status: data });
-    } catch (error) {
-        logger.error({ err: error, requestId: req.id, userId: req.user?.id }, 'WhatsApp status check error');
-        res.status(502).json({ success: false, error: 'تعذر الاتصال بخدمة واتساب حالياً' });
+    const { instance } = getEvolutionConfig();
+    const result = await callEvolutionApi(`/instance/connectionState/${instance}`, undefined, { method: 'GET' });
+    if (!result.success) {
+        return res.status(502).json({ success: false, error: 'تعذر الاتصال بخدمة واتساب حالياً' });
     }
+    res.json({ success: true, status: result.data });
 });
 
-// Export the sendOrderInvoice function for use in other routes
+// Export functions for use in other routes & tests
 module.exports = router;
 module.exports.sendOrderInvoice = sendOrderInvoice;
+module.exports.sendWhatsAppMessage = sendWhatsAppMessage;
+module.exports.sendTextMessage = sendTextMessage;
+module.exports.sendMediaMessage = sendMediaMessage;
+module.exports.sendAudioMessage = sendAudioMessage;
+module.exports.sendLocationMessage = sendLocationMessage;
+module.exports.fetchMediaBase64 = fetchMediaBase64;
+module.exports.verifyEvolutionWebhook = verifyEvolutionWebhook;
+module.exports.parseIncomingWebhookMessage = parseIncomingWebhookMessage;

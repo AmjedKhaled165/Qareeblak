@@ -117,6 +117,13 @@ module.exports = function configureMiddleware(app, express) {
 
     // Body parsing (Strict limit against Memory Exhaustion/DoS; keep rawBody for webhook HMAC)
     app.use(cookieParser());
+    // Allow larger JSON payloads (base64 media/audio/documents) for Evolution API WhatsApp webhook
+    app.use('/api/whatsapp/webhook', express.json({
+        limit: '25mb',
+        verify: (req, _res, buf) => {
+            req.rawBody = buf;
+        }
+    }));
     app.use(express.json({
         limit: '10mb',
         verify: (req, _res, buf) => {

@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const nodeCrypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
 // Ensure env vars needed by module initializers are present for unit tests
@@ -397,4 +398,183 @@ test('resolveDbSslConfig supports internal Coolify Postgres with DB_SSL=false wh
         db.resolveDbSslConfig(`${internalUrl}?sslmode=require`, { NODE_ENV: 'development', DB_SSL: 'false' }),
         { rejectUnauthorized: false, ca: undefined }
     );
+});
+
+// =====================================================================
+// 9. Evolution API v2 WhatsApp Webhook Auth & Media Normalization
+// =====================================================================
+test('verifyEvolutionWebhook accepts HMAC-SHA256 and shared secret headers while rejecting forged/missing credentials', () => {
+    const whatsapp = require('../routes/whatsapp');
+    const prevSecret = process.env.EVOLUTION_WEBHOOK_SECRET;
+    const prevEnv = process.env.NODE_ENV;
+
+    try {
+        process.env.NODE_ENV = 'production';
+        process.env.EVOLUTION_WEBHOOK_SECRET = 'test_evolution_secret_12345';
+
+        const payload = { event: 'messages.upsert', data: { key: { id: 'msg1' } } };
+        const rawBody = Buffer.from(JSON.stringify(payload));
+        const digest = nodeCrypto
+            .createHmac('sha256', process.env.EVOLUTION_WEBHOOK_SECRET)
+            .update(rawBody)
+            .digest('hex');
+
+        // HMAC with sha256= prefix
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({
+                headers: { 'x-evolution-hmac-sha256': `sha256=${digest}` },
+                rawBody,
+                body: payload,
+            }),
+            true
+        );
+
+        // Bare HMAC hex on x-hub-signature-256
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({
+                headers: { 'x-hub-signature-256': digest },
+                rawBody,
+                body: payload,
+            }),
+            true
+        );
+
+        // Evolution v2 custom header x-webhook-secret and apikey
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({
+                headers: { 'x-webhook-secret': 'test_evolution_secret_12345' },
+                rawBody,
+                body: payload,
+            }),
+            true
+        );
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({
+                headers: { apikey: 'test_evolution_secret_12345' },
+                rawBody,
+                body: payload,
+            }),
+            true
+        );
+
+        // Reject wrong secret, wrong HMAC, or missing headers
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({
+                headers: { 'x-webhook-secret': 'wrong_secret' },
+                rawBody,
+                body: payload,
+            }),
+            false
+        );
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({
+                headers: { 'x-evolution-hmac-sha256': 'sha256=deadbeef' },
+                rawBody,
+                body: payload,
+            }),
+            false
+        );
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({ headers: {}, rawBody, body: payload }),
+            false
+        );
+
+        // Reject missing EVOLUTION_WEBHOOK_SECRET in production
+        delete process.env.EVOLUTION_WEBHOOK_SECRET;
+        assert.equal(
+            whatsapp.verifyEvolutionWebhook({
+                headers: { 'x-webhook-secret': 'anything' },
+                rawBody,
+                body: payload,
+            }),
+            false
+        );
+    } finally {
+        if (prevSecret === undefined) delete process.env.EVOLUTION_WEBHOOK_SECRET;
+        else process.env.EVOLUTION_WEBHOOK_SECRET = prevSecret;
+        if (prevEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevEnv;
+    }
+});
+
+test('parseIncomingWebhookMessage normalizes text, image, document, video, audio, and location payloads', () => {
+    const whatsapp = require('../routes/whatsapp');
+
+    const textMsg = whatsapp.parseIncomingWebhookMessage({
+        key: { remoteJid: '201012345678@s.whatsapp.net', fromMe: false, id: 'm1' },
+        pushName: 'Ahmed',
+        message: { extendedTextMessage: { text: 'السلام عليكم' } },
+    });
+    assert.equal(textMsg.type, 'text');
+    assert.equal(textMsg.text, 'السلام عليكم');
+    assert.equal(textMsg.senderPhone, '201012345678');
+    assert.equal(textMsg.fromMe, false);
+
+    const imgMsg = whatsapp.parseIncomingWebhookMessage({
+        key: { remoteJid: '201012345678@s.whatsapp.net', fromMe: false, id: 'm2' },
+        base64: 'AAAABBBB',
+        message: {
+            ephemeralMessage: {
+                message: {
+                    imageMessage: { caption: 'روشتة', mimetype: 'image/jpeg' },
+                },
+            },
+        },
+    });
+    assert.equal(imgMsg.type, 'image');
+    assert.equal(imgMsg.caption, 'روشتة');
+    assert.equal(imgMsg.mimetype, 'image/jpeg');
+    assert.equal(imgMsg.hasBase64, true);
+    assert.equal(imgMsg.base64Length, 8);
+
+    const docMsg = whatsapp.parseIncomingWebhookMessage({
+        key: { remoteJid: '201012345678@s.whatsapp.net', fromMe: true, id: 'm3' },
+        message: {
+            documentWithCaptionMessage: {
+                message: {
+                    documentMessage: {
+                        fileName: 'invoice.pdf',
+                        mimetype: 'application/pdf',
+                        caption: 'فاتورة الطلب',
+                    },
+                },
+            },
+        },
+    });
+    assert.equal(docMsg.type, 'document');
+    assert.equal(docMsg.fileName, 'invoice.pdf');
+    assert.equal(docMsg.mimetype, 'application/pdf');
+    assert.equal(docMsg.caption, 'فاتورة الطلب');
+    assert.equal(docMsg.fromMe, true);
+
+    const vidMsg = whatsapp.parseIncomingWebhookMessage({
+        key: { remoteJid: '201012345678@s.whatsapp.net', fromMe: false, id: 'm4' },
+        message: { videoMessage: { caption: 'فيديو', mimetype: 'video/mp4', seconds: 12 } },
+    });
+    assert.equal(vidMsg.type, 'video');
+    assert.equal(vidMsg.seconds, 12);
+
+    const audioMsg = whatsapp.parseIncomingWebhookMessage({
+        key: { remoteJid: '201012345678@s.whatsapp.net', fromMe: false, id: 'm5' },
+        message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds: 5 } },
+    });
+    assert.equal(audioMsg.type, 'audio');
+    assert.equal(audioMsg.ptt, true);
+    assert.equal(audioMsg.seconds, 5);
+
+    const locMsg = whatsapp.parseIncomingWebhookMessage({
+        key: { remoteJid: '201012345678@s.whatsapp.net', fromMe: false, id: 'm6' },
+        message: {
+            locationMessage: {
+                degreesLatitude: 27.18096,
+                degreesLongitude: 31.18368,
+                name: 'أسيوط',
+                address: 'شارع الجمهورية',
+            },
+        },
+    });
+    assert.equal(locMsg.type, 'location');
+    assert.equal(locMsg.latitude, 27.18096);
+    assert.equal(locMsg.longitude, 31.18368);
+    assert.equal(locMsg.name, 'أسيوط');
 });
