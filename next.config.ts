@@ -81,15 +81,15 @@ const nextConfig: NextConfig = {
       "default-src 'self'",
       // unsafe-inline needed for Next.js inline styles, unsafe-eval for framer-motion in dev
       isDev
-        ? "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://apis.google.com"
-        : "script-src 'self' 'unsafe-inline' blob: https://apis.google.com",
+        ? "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://apis.google.com https://static.cloudflareinsights.com"
+        : "script-src 'self' 'unsafe-inline' blob: https://apis.google.com https://static.cloudflareinsights.com",
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' data: https://fonts.gstatic.com",
       "worker-src 'self' blob:",
       "img-src 'self' data: blob: https:",
       "media-src 'self' blob:",
       // WebSocket + API + Firebase endpoints
-      `connect-src 'self' ${isDev ? 'ws: wss: http://127.0.0.1:5000 http://localhost:5000 ' : ''}wss://qareeblak.com wss://www.qareeblak.com wss://api.qareeblak.com https://qareeblak.com https://www.qareeblak.com https://api.qareeblak.com https://wa.qareeblak.com https://firebaseapp.com https://firebase.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com`,
+      `connect-src 'self' ${isDev ? 'ws: wss: http://127.0.0.1:5000 http://localhost:5000 ' : ''}wss://qareeblak.com wss://www.qareeblak.com wss://api.qareeblak.com https://qareeblak.com https://www.qareeblak.com https://api.qareeblak.com https://wa.qareeblak.com https://firebaseapp.com https://firebase.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://cloudflareinsights.com`,
       // Google OAuth popup
       "frame-src 'self' https://accounts.google.com https://qareeblak.firebaseapp.com https://qareeblak-810d3.firebaseapp.com https://qareeblak-assiut.firebaseapp.com",
       "frame-ancestors 'none'",

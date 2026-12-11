@@ -179,7 +179,7 @@ export default function DriverTrackingPage() {
         }
 
         socketRef.current = io(SOCKET_URL, {
-            transports: ['polling'],
+            transports: ['websocket', 'polling'],
             auth: { token },
             reconnectionAttempts: 5,
             reconnectionDelay: 1000

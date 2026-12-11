@@ -90,7 +90,7 @@ export function NotificationBell() {
                 }
 
                 const socket = io(API_BASE, {
-                    transports: ['polling'],
+                    transports: ['websocket', 'polling'],
                     auth: { token }
                 });
                 socketRef.current = socket;

@@ -416,6 +416,7 @@ async function runStartupMigrations() {
         await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS max_active_orders INTEGER DEFAULT 10");
         await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS cash_number VARCHAR(100)");
         await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS instapay_account VARCHAR(100)");
+        await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1");
         await query("ALTER TABLE providers ADD COLUMN IF NOT EXISTS is_online BOOLEAN DEFAULT false");
 
         // 6. Migration: Wheel of Luck Tables

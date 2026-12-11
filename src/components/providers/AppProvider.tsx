@@ -399,7 +399,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }
 
             socket = io(socketUrl, {
-                transports: ['polling'],
+                transports: ['websocket', 'polling'],
                 auth: { token: token || undefined },
                 reconnectionAttempts: 3,
                 reconnectionDelay: 5000,
