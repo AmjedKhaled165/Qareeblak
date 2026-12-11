@@ -161,7 +161,6 @@ const chatRoutes = require('./routes/chat');
 const notificationsRoutes = require('./routes/notifications');
 const adminRoutes = require('./routes/admin');
 const wheelRoutes = require('./routes/wheel');
-const debugAuthRoutes = require('./routes/debug-auth');
 const deliveryRoutes = require('./routes/delivery');
 const providerOrdersRoutes = require('./routes/provider-orders');
 const pushRoutes = require('./routes/push');
@@ -217,9 +216,18 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/wheel', wheelRoutes);
 app.use('/api/provider-orders', providerOrdersRoutes);
 app.use('/api/push', pushRoutes);
-// Only load debug routes when explicitly enabled in development
-if (process.env.NODE_ENV === 'development' && process.env.ENABLE_DEBUG_ROUTES === 'true') {
-    app.use('/api/debug', debugAuthRoutes);
+// Lazy-load debug routes ONLY when explicitly enabled outside production
+// (routes/debug-auth.js is excluded from Docker builds via server/.dockerignore)
+let mountedDebugRoutes = null;
+if (process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEBUG_ROUTES === 'true') {
+    try {
+        mountedDebugRoutes = require('./routes/debug-auth');
+    } catch (err) {
+        logger.warn({ err }, 'Debug auth routes requested but module could not be loaded');
+    }
+}
+if (mountedDebugRoutes) {
+    app.use('/api/debug', mountedDebugRoutes);
 } else {
     app.use('/api/debug', (req, res) => res.status(404).json({ error: 'Not Found' }));
 }

@@ -35,7 +35,7 @@ const initializeWorkers = async () => {
     // Create a dedicated Redis connection for BullMQ with Upstash specifications
     let _bullQuotaExceeded = false;
 
-    const connection = new IORedis(redisUrl, {
+    const bullConnectionOptions = {
         ...getRedisConnectionOptions(redisUrl, {
             connectTimeout: 20000,
             maxRetriesPerRequest: null,
@@ -46,7 +46,11 @@ const initializeWorkers = async () => {
             if (times > 3) return null;
             return Math.min(times * 500, 2000);
         },
-    });
+    };
+    // BullMQ uses blocking Redis commands (BRPOPLPUSH/BZPOPMIN); fixed commandTimeout breaks workers.
+    delete bullConnectionOptions.commandTimeout;
+
+    const connection = new IORedis(redisUrl, bullConnectionOptions);
 
     // Test connection before initializing workers
     await new Promise((resolve, reject) => {
@@ -121,7 +125,7 @@ const initializeWorkers = async () => {
                     logger.warn(`Unknown notification type: ${type}`);
             }
         } catch (err) {
-            logger.error(`Error processing job ${job.id}:`, err);
+            logger.error({ err, jobId: job.id }, 'Error processing notification job');
             throw err; // triggers BullMQ retry
         }
     }, { connection });
@@ -133,14 +137,14 @@ const initializeWorkers = async () => {
         if (now - _notifErrorWindow > 60000) { _notifErrors = 0; _notifErrorWindow = now; }
         _notifErrors++;
         if (_notifErrors <= 5) {
-            logger.error('BullMQ Worker Error:', err.message);
+            logger.error({ err }, 'BullMQ Worker Error');
         } else if (_notifErrors === 6) {
             logger.error('BullMQ Worker: too many errors — closing worker to prevent memory flood.');
             worker.close(true).catch(() => {});
         }
     });
     worker.on('completed', (job) => logger.debug(`Job ${job.id} completed`));
-    worker.on('failed', (job, err) => logger.error(`Job ${job.id} failed: ${err.message}`));
+    worker.on('failed', (job, err) => logger.error({ err, jobId: job?.id }, 'BullMQ notification job failed'));
     // ==========================================
     // MAINTENANCE QUEUE: Scheduled cleanup jobs
     // ==========================================
@@ -242,13 +246,13 @@ const initializeWorkers = async () => {
         if (now - _maintErrorWindow > 60000) { _maintErrors = 0; _maintErrorWindow = now; }
         _maintErrors++;
         if (_maintErrors <= 5) {
-            logger.error('BullMQ Maintenance Worker Error:', err.message);
+            logger.error({ err }, 'BullMQ Maintenance Worker Error');
         } else if (_maintErrors === 6) {
             logger.error('BullMQ Maintenance Worker: too many errors — closing worker to prevent memory flood.');
             maintenanceWorker.close(true).catch(() => {});
         }
     });
-    maintenanceWorker.on('failed', (job, err) => logger.error(`[Maintenance] Job ${job?.id} failed: ${err.message}`));
+    maintenanceWorker.on('failed', (job, err) => logger.error({ err, jobId: job?.id }, 'BullMQ maintenance job failed'));
 
     // Schedule daily guest cleanup at 3AM (cron: 0 3 * * *)
     // BullMQ repeat pattern uses cron syntax
