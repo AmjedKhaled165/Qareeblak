@@ -10,58 +10,33 @@ on:
     branches:
       - main
 
+permissions: {}
+
 jobs:
-  build-and-push:
+  deploy:
+    name: Trigger Coolify Backend Deployment
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set lowercase owner for GHCR tag
-        run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push Backend image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./server
-          push: true
-          provenance: false
-          tags: |
-            ghcr.io/${{ env.OWNER_LC }}/qareeblak-backend:latest
-            ghcr.io/${{ env.OWNER_LC }}/qareeblak-backend:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Trigger Coolify Backend Deployment
-        if: success()
+      - name: Trigger Coolify Backend Webhook
+        env:
+          WEBHOOK: ${{ secrets.COOLIFY_BACKEND_WEBHOOK }}
+          TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
         run: |
-          WEBHOOK="${{ secrets.COOLIFY_BACKEND_WEBHOOK }}"
-          if [ -z "$WEBHOOK" ]; then
-            echo "::warning::COOLIFY_BACKEND_WEBHOOK is empty. Skipping deploy trigger."
-            exit 0
+          if [ -z "$WEBHOOK" ] || [ -z "$TOKEN" ]; then
+            echo "::error::Missing COOLIFY_BACKEND_WEBHOOK or COOLIFY_API_TOKEN."
+            exit 1
           fi
 
-          HTTP_CODE=$(curl -k -sS -o /tmp/coolify_backend_resp.txt -w "%{http_code}" \
+          HTTP_CODE=$(curl -sS --max-time 30 -o /tmp/coolify_resp.txt -w "%{http_code}" \
             -X POST "$WEBHOOK" \
-            -H "Authorization: Bearer ${{ secrets.COOLIFY_API_TOKEN }}" || true)
-          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
-            echo "Coolify backend trigger succeeded (HTTP $HTTP_CODE)."
-            exit 0
-          fi
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/json")
 
-          echo "::warning::Coolify backend trigger failed with HTTP $HTTP_CODE. Check webhook secret or permissions."
-          head -c 300 /tmp/coolify_backend_resp.txt || true
+          echo "Coolify response (HTTP $HTTP_CODE):"
+          head -c 300 /tmp/coolify_resp.txt || true
+          echo ""
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Coolify Backend trigger failed (HTTP $HTTP_CODE)."
+            exit 1
+          fi
