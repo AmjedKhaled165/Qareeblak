@@ -833,10 +833,20 @@ void main() {
       expect(find.text('إنشاء'), findsOneWidget);
       expect(find.text('تسجيل دخول'), findsOneWidget);
 
-      // 3. AdminSettingsScreen removes hardcoded mock IPs
+      // 3. AdminSettingsScreen removes hardcoded mock IPs & exposes v2 WhatsApp messaging
       await tester.pumpWidget(_wrapRtl(const AdminSettingsScreen(), overrides: baseOverrides));
       await tester.pumpAndSettle();
       expect(find.text('197.45.12.90'), findsNothing);
+      expect(find.text('إرسال رسالة واتساب مباشرة'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('حماية الخادم والوصول'),
+        200,
+        scrollable: find.descendant(
+          of: find.byType(ListView),
+          matching: find.byType(Scrollable),
+        ).first,
+      );
+      await tester.pumpAndSettle();
       expect(find.text('حماية الخادم والوصول'), findsOneWidget);
 
       // 4. AdminCatalogScreen pricing tab replaces fake save toast

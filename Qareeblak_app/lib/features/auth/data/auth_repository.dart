@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/auth_session_provider.dart';
@@ -255,16 +256,49 @@ class AuthRepository {
         'تم تقديم طلبك بنجاح! سيتم مراجعته من الإدارة.';
   }
 
+  /// Unwraps user payloads across both flat `/auth/me` responses
+  /// (`{ id, display_id, user_type, ... }`) and nested `{ user }` / `{ data: { user } }` wrappers.
+  static Map<String, dynamic>? unwrapUserPayload(dynamic raw) {
+    if (raw is! Map) return null;
+    final body = Map<String, dynamic>.from(raw);
+    final direct = body['user'];
+    if (direct is Map) {
+      return Map<String, dynamic>.from(direct);
+    }
+    final data = body['data'];
+    if (data is Map) {
+      if (data['user'] is Map) {
+        return Map<String, dynamic>.from(data['user'] as Map);
+      }
+      if (data.containsKey('id') ||
+          data.containsKey('display_id') ||
+          data.containsKey('user_type') ||
+          data.containsKey('type') ||
+          data.containsKey('role')) {
+        return Map<String, dynamic>.from(data);
+      }
+    }
+    final looksLikeUserObject = body.containsKey('id') ||
+        body.containsKey('display_id') ||
+        body.containsKey('user_type') ||
+        body.containsKey('type') ||
+        body.containsKey('email');
+    if (looksLikeUserObject) {
+      return body;
+    }
+    return null;
+  }
+
   Future<Map<String, dynamic>?> getCurrentUser() async {
     final response = await _client.request<Map<String, dynamic>>(
       ApiEndpoints.me,
       method: 'GET',
     );
-    final data = response.data;
-    if (data != null) {
-      await _sessionNotifier.updateCachedUser(data);
+    final user = unwrapUserPayload(response.data);
+    if (user != null) {
+      await _sessionNotifier.updateCachedUser(user);
     }
-    return data;
+    return user;
   }
 
   Future<Map<String, dynamic>?> updateProfile(
@@ -307,6 +341,10 @@ class AuthRepository {
       await _client.request<Map<String, dynamic>>(
         ApiEndpoints.logout,
         method: 'POST',
+        options: Options(
+          sendTimeout: const Duration(seconds: 5),
+          receiveTimeout: const Duration(seconds: 5),
+        ),
       );
     } catch (_) {
       // Clear local session regardless of network availability.
@@ -318,13 +356,7 @@ class AuthRepository {
   }
 
   Map<String, dynamic>? _extractUser(Map<String, dynamic> body) {
-    final direct = body['user'];
-    if (direct is Map<String, dynamic>) return direct;
-    final data = body['data'];
-    if (data is Map<String, dynamic> && data['user'] is Map<String, dynamic>) {
-      return data['user'] as Map<String, dynamic>;
-    }
-    return null;
+    return unwrapUserPayload(body);
   }
 
   Future<void> _persistRefreshTokenFromBody(Map<String, dynamic> body) async {

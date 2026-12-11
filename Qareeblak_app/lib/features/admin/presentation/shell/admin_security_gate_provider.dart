@@ -208,6 +208,28 @@ class AdminSecurityGateNotifier extends Notifier<AdminSecurityGateState> {
     return false;
   }
 
+  /// Verifies an existing admin session with `GET /api/auth/me` and unlocks
+  /// the gate if the server confirms `admin` / `owner` permissions.
+  Future<bool> verifyActiveSession() async {
+    final generation = _lifecycleGeneration;
+    try {
+      final ok =
+          await ref.read(adminRepositoryProvider).verifyCurrentAdminSession();
+      if (!_isAlive(generation)) return ok;
+      if (ok) {
+        state = state.copyWith(
+          isVerified: true,
+          failedAttempts: 0,
+          clearLockout: true,
+          clearError: true,
+        );
+      }
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Marks gate verified directly when caller already holds a fresh verified token.
   void markVerifiedForSession() {
     state = state.copyWith(

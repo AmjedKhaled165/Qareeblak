@@ -10,6 +10,7 @@ import 'package:qareeblak_app/core/network/dio_client.dart';
 import 'package:qareeblak_app/core/storage/secure_storage_service.dart';
 import 'package:qareeblak_app/features/admin/data/admin_repository.dart';
 import 'package:qareeblak_app/features/admin/domain/admin_models.dart';
+import 'package:qareeblak_app/features/auth/data/auth_repository.dart';
 import 'package:qareeblak_app/features/chat/data/chat_repository.dart';
 import 'package:qareeblak_app/features/partner/domain/partner_models.dart';
 import 'package:qareeblak_app/features/tracking/data/tracking_repository.dart';
@@ -272,6 +273,73 @@ void main() {
       });
       final adminRepo = AdminRepository(client);
       expect(await adminRepo.verifyCurrentAdminSession(), true);
+      client.dio.close();
+    });
+
+    test('AuthRepository.unwrapUserPayload and AdminRepository align with flat /auth/me & v2 WhatsApp endpoints', () async {
+      final flat = AuthRepository.unwrapUserPayload({
+        'id': 'enc_u_9',
+        'display_id': 9,
+        'user_type': 'Admin',
+        'email': 'admin@qareeblak.com',
+      });
+      expect(flat?['id'], 'enc_u_9');
+      expect(flat?['user_type'], 'Admin');
+
+      final nested = AuthRepository.unwrapUserPayload({
+        'user': {'id': 5, 'user_type': 'owner'},
+      });
+      expect(nested?['id'], 5);
+
+      final nestedData = AuthRepository.unwrapUserPayload({
+        'data': {
+          'user': {'id': 7, 'user_type': 'customer'},
+        },
+      });
+      expect(nestedData?['id'], 7);
+
+      expect(AuthRepository.unwrapUserPayload({'error': 'Unauthorized'}), isNull);
+
+      final storage = _MemorySecureStorage();
+      await storage.saveQareeblakToken('admin-jwt');
+      final client = DioClient(storage: storage, onSessionExpired: () async {});
+      var roleToReturn = 'OWNER';
+      client.dio.httpClientAdapter = _MockAdapter((options) {
+        if (options.path == ApiEndpoints.login) {
+          return _jsonBody({
+            'success': true,
+            'data': {
+              'token': 'jwt_body_token',
+              'refreshToken': 'refresh_from_body',
+              'user': {'id': 1, 'user_type': 'Admin'},
+            },
+          });
+        }
+        return _jsonBody({
+          'id': 'enc_admin_1',
+          'user_type': roleToReturn,
+          'email': 'admin@qareeblak.com',
+        });
+      });
+
+      final adminRepo = AdminRepository(client, storage);
+      expect(await adminRepo.verifyCurrentAdminSession(), true);
+      roleToReturn = 'customer';
+      expect(await adminRepo.verifyCurrentAdminSession(), false);
+
+      final loginRes = await adminRepo.verifyAdminLogin(
+        identifier: 'admin@qareeblak.com',
+        password: 'SecretPassword!1',
+      );
+      expect(loginRes.ok, true);
+      expect(loginRes.token, 'jwt_body_token');
+      expect(await storage.getRefreshToken(), 'refresh_from_body');
+
+      expect(ApiEndpoints.whatsappSendText, '/whatsapp/send-text');
+      expect(ApiEndpoints.whatsappSendMedia, '/whatsapp/send-media');
+      expect(ApiEndpoints.whatsappSendAudio, '/whatsapp/send-audio');
+      expect(ApiEndpoints.whatsappSendLocation, '/whatsapp/send-location');
+      expect(ApiEndpoints.whatsappFetchMedia, '/whatsapp/fetch-media');
       client.dio.close();
     });
   });

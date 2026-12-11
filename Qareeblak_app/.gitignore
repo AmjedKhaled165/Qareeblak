@@ -51,6 +51,8 @@ app.*.map.json
 *.jks
 *.keystore
 android/key.properties
+**/key.properties
+!**/key.properties.example
 !android/key.properties.example
 *.p12
 *.p8

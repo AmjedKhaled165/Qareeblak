@@ -326,10 +326,27 @@ class AuthSessionNotifier extends Notifier<AuthSessionState> {
       await storage.saveUserJson(jsonEncode(merged));
     }
 
+    final rawRole = (updatedUser['user_type'] ??
+            updatedUser['type'] ??
+            updatedUser['rawRole'] ??
+            updatedUser['role'])
+        ?.toString()
+        .trim();
+    final nextRole = (rawRole != null && rawRole.isNotEmpty)
+        ? UserRole.fromBackendString(
+            rawRole,
+            isHalanSession: state.isHalanSession,
+          )
+        : state.role;
+
     _updateState(
       state.copyWith(
+        role: nextRole,
+        userId: updatedUser['id']?.toString() ?? state.userId,
+        displayId: updatedUser['display_id']?.toString() ?? state.displayId,
         name: (updatedUser['name'] ?? updatedUser['name_ar'])?.toString() ??
             state.name,
+        email: updatedUser['email']?.toString() ?? state.email,
         phone: updatedUser['phone']?.toString() ?? state.phone,
         avatar: updatedUser.containsKey('avatar')
             ? updatedUser['avatar']?.toString()

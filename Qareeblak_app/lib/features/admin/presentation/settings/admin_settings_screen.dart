@@ -25,9 +25,12 @@ class AdminSettingsScreen extends ConsumerStatefulWidget {
 
 class _AdminSettingsScreenState extends ConsumerState<AdminSettingsScreen> {
   final _invoiceOrderIdCtrl = TextEditingController();
+  final _waPhoneCtrl = TextEditingController();
+  final _waTextCtrl = TextEditingController();
 
   bool _isLoading = true;
   bool _isSendingInvoice = false;
+  bool _isSendingText = false;
   bool _isCheckingHealth = false;
 
   WhatsAppStatusModel _waStatus = const WhatsAppStatusModel();
@@ -42,6 +45,8 @@ class _AdminSettingsScreenState extends ConsumerState<AdminSettingsScreen> {
   @override
   void dispose() {
     _invoiceOrderIdCtrl.dispose();
+    _waPhoneCtrl.dispose();
+    _waTextCtrl.dispose();
     super.dispose();
   }
 
@@ -123,6 +128,39 @@ class _AdminSettingsScreenState extends ConsumerState<AdminSettingsScreen> {
       );
     } finally {
       if (mounted) setState(() => _isSendingInvoice = false);
+    }
+  }
+
+  Future<void> _sendDirectText() async {
+    final phone = _waPhoneCtrl.text.trim();
+    final text = _waTextCtrl.text.trim();
+    if (phone.length < 7 || text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('يرجى إدخال رقم هاتف صحيح ونص الرسالة أولاً'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _isSendingText = true);
+    try {
+      await ref.read(adminRepositoryProvider).sendWhatsAppText(
+            phone: phone,
+            text: text,
+          );
+      if (!mounted) return;
+      _waTextCtrl.clear();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تم إرسال رسالة واتساب إلى $phone بنجاح')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(formatArabicActionError('تعذر إرسال الرسالة', e))),
+      );
+    } finally {
+      if (mounted) setState(() => _isSendingText = false);
     }
   }
 
@@ -231,6 +269,44 @@ class _AdminSettingsScreenState extends ConsumerState<AdminSettingsScreen> {
                               ),
                             ),
                           ],
+                        ),
+                        const Divider(height: AppSpacing.lg),
+                        Text(
+                          'إرسال رسالة واتساب مباشرة',
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: AppSpacing.xs),
+                        TextField(
+                          controller: _waPhoneCtrl,
+                          keyboardType: TextInputType.phone,
+                          textDirection: TextDirection.ltr,
+                          decoration: const InputDecoration(
+                            labelText: 'رقم الهاتف (مثال: 010xxxxxxxx)',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: AppSpacing.xs),
+                        TextField(
+                          controller: _waTextCtrl,
+                          minLines: 2,
+                          maxLines: 4,
+                          decoration: const InputDecoration(
+                            labelText: 'نص الرسالة',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: AppSpacing.xs),
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: OutlinedButton.icon(
+                            onPressed: _isSendingText ? null : _sendDirectText,
+                            icon: const Icon(LucideIcons.messageSquare, size: 15),
+                            label: Text(
+                              _isSendingText ? 'جاري الإرسال...' : 'إرسال رسالة نصية',
+                            ),
+                          ),
                         ),
                       ],
                     ),

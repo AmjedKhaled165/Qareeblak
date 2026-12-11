@@ -167,6 +167,11 @@ class ApiEndpoints {
   static const String whatsappStatus = '/whatsapp/status';
   static String whatsappSendInvoice(String orderId) =>
       '/whatsapp/send-invoice/$orderId';
+  static const String whatsappSendText = '/whatsapp/send-text';
+  static const String whatsappSendMedia = '/whatsapp/send-media';
+  static const String whatsappSendAudio = '/whatsapp/send-audio';
+  static const String whatsappSendLocation = '/whatsapp/send-location';
+  static const String whatsappFetchMedia = '/whatsapp/fetch-media';
 
   /// Public endpoints that MUST NOT receive an `Authorization` header.
   static const Set<String> publicAuthEndpoints = {

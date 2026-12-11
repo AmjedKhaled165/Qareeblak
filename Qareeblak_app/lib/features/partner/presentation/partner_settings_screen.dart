@@ -14,6 +14,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/theme/theme_provider.dart';
 import '../../../core/widgets/app_smart_image.dart';
 import '../../../core/widgets/app_toast.dart';
+import '../../auth/data/auth_repository.dart';
 import '../data/partner_repository.dart';
 import 'providers/courier_tracking_provider.dart';
 
@@ -205,7 +206,7 @@ class _PartnerSettingsScreenState extends ConsumerState<PartnerSettingsScreen> {
           .read(courierTrackingProvider.notifier)
           .stopTracking(emitLogout: true);
     }
-    await ref.read(authSessionProvider.notifier).clearSession();
+    await ref.read(authRepositoryProvider).logout();
   }
 
   @override

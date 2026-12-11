@@ -51,3 +51,13 @@ subprojects {
         }
     }
 }
+
+// AGP 9.3.1 bundled Android Lint invokes JDK 21 List.removeLast() in JavaDocParser.
+// Skip lintVital* tasks automatically when building on JDK 17.
+allprojects {
+    tasks.matching { it.name.startsWith("lintVital") }.configureEach {
+        if (JavaVersion.current() < JavaVersion.VERSION_21) {
+            enabled = false
+        }
+    }
+}

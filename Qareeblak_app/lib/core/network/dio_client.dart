@@ -148,9 +148,10 @@ class DioClient {
         ) ||
         normalizedPath == ApiEndpoints.refresh;
 
-    final hadToken = request.headers['Authorization'] != null;
+    final hasAuthOrRefresh = request.headers['Authorization'] != null ||
+        ((await _storage.getRefreshToken())?.isNotEmpty ?? false);
     if (statusCode == 401 &&
-        hadToken &&
+        hasAuthOrRefresh &&
         !isAuthEndpoint &&
         request.extra['retried_401'] != true) {
       final refreshed = await _attemptTokenRefresh();

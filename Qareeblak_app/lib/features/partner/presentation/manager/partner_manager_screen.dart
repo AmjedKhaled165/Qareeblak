@@ -11,6 +11,7 @@ import '../../../../core/constants/app_colors.dart';
 import '../../../../core/constants/app_spacing.dart';
 import '../../../../core/router/app_routes.dart';
 import '../../../../core/theme/app_theme.dart';
+import '../../../auth/data/auth_repository.dart';
 import '../../../notifications/presentation/widgets/notification_bell_button.dart';
 import '../../data/partner_repository.dart';
 import '../../domain/partner_models.dart';
@@ -83,7 +84,7 @@ class _PartnerManagerScreenState extends ConsumerState<PartnerManagerScreen>
   }
 
   Future<void> _handleLogout() async {
-    await ref.read(authSessionProvider.notifier).clearSession();
+    await ref.read(authRepositoryProvider).logout();
     if (mounted) {
       context.go(AppRoutes.loginPartner);
     }

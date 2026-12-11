@@ -11,6 +11,7 @@ import '../../../../core/constants/app_spacing.dart';
 import '../../../../core/router/app_routes.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/theme/theme_provider.dart';
+import '../../../auth/data/auth_repository.dart';
 import 'admin_security_gate_provider.dart';
 
 /// Enforces the server-verified [AdminSecurityGateNotifier] and wraps verified
@@ -302,9 +303,7 @@ class _AdminSecurityGateViewState
 
                     TextButton.icon(
                       onPressed: () async {
-                        await ref
-                            .read(authSessionProvider.notifier)
-                            .clearSession();
+                        await ref.read(authRepositoryProvider).logout();
                       },
                       icon: const Icon(LucideIcons.logOut, size: 16),
                       label: const Text('تسجيل الخروج من الجلسة'),
@@ -571,7 +570,7 @@ class _AdminNavigationDrawer extends ConsumerWidget {
               onTap: () async {
                 Navigator.of(context).pop();
                 ref.read(adminSecurityGateProvider.notifier).lockSession();
-                await ref.read(authSessionProvider.notifier).clearSession();
+                await ref.read(authRepositoryProvider).logout();
               },
             ),
           ],

@@ -3,13 +3,13 @@ import 'package:go_router/go_router.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../../core/auth/auth_session_provider.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/constants/app_spacing.dart';
 import '../../../core/router/app_routes.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/theme/theme_provider.dart';
 import '../../../core/widgets/app_smart_image.dart';
+import '../../auth/data/auth_repository.dart';
 import '../../chat/domain/chat_models.dart';
 import '../../chat/presentation/provider_consultation_chat_screen.dart';
 import '../../explore/domain/category_utils.dart';
@@ -324,7 +324,7 @@ class _ProviderDashboardScreenState
               } else if (value == 'theme') {
                 ref.read(themeModeProvider.notifier).toggleTheme();
               } else if (value == 'logout') {
-                await ref.read(authSessionProvider.notifier).clearSession();
+                await ref.read(authRepositoryProvider).logout();
               }
             },
             itemBuilder: (_) => [

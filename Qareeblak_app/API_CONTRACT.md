@@ -72,7 +72,7 @@
 | `POST` | `/api/auth/forgot-password` | Public | `{ email }` | `{ success, message }` |
 | `POST` | `/api/auth/reset-password` | Public | `{ token, newPassword }` | `{ success, message }` (revokes sessions) |
 | `POST` | `/api/auth/google-sync` | Public | `{ name?, email, googleUid?, avatar?, firebaseIdToken?, isDevMock? }` | `{ success, message, user, phoneRequired }` (+ cookies) |
-| `POST` | `/api/auth/refresh` | Cookie `refreshToken` | Empty body; sends `Cookie: refreshToken=...` | `{ success, token, accessToken }` |
+| `POST` | `/api/auth/refresh` | Cookie `refreshToken` or JSON body | `{ refreshToken? }` (cookie or body) | `{ success, token, accessToken, refreshToken }` |
 | `POST` | `/api/auth/logout` | Optional | Empty body | Clears auth cookies `{ success, message }` |
 | `GET` | `/api/auth/me` | Bearer (`verifyToken`) | — | Obfuscated user object |
 | `PUT` | `/api/auth/profile` | Bearer (`verifyToken`) | `{ name?, phone?, avatar?, cover_photo?, coverImage?, category?, location?, oldPassword?, newPassword? }` | `{ success, message, user }` |
@@ -205,8 +205,8 @@
 | `GET` | `/api/admin/couriers/available` | Admin | Available couriers list |
 | `GET` | `/api/admin/audit-logs` | Admin | `?page=&limit=&action=&userId=&dateFrom=` |
 | `GET` / `POST` / `DELETE` | `/api/admin/orders/:id`, `/api/admin/catalog/categories` | Admin | Referenced in `src/lib/admin-api.ts` (note: not yet mounted in `server/routes/admin.js`; guard UI gracefully) |
-| `GET` / `POST` / `DELETE` | `/api/push/vapid-key`, `/subscribe`, `/unsubscribe`, `/test` | Public / Bearer | Web Push endpoints |
-| `GET` / `POST` | `/api/whatsapp/status`, `/api/whatsapp/send-invoice/:orderId`, `/webhook` | Admin / Webhook HMAC | WhatsApp Evolution API integration |
+| `GET` / `POST` / `DELETE` | `/api/push/vapid-key`, `/subscribe`, `/unsubscribe`, `/fcm-token`, `/test` | Public / Bearer | Web Push + FCM mobile token lifecycle |
+| `GET` / `POST` | `/api/whatsapp/status`, `/send-invoice/:orderId`, `/send-text`, `/send-media`, `/send-audio`, `/send-location`, `/fetch-media`, `/webhook` | Admin / Webhook Secret | WhatsApp Evolution API v2 integration |
 
 ---
 

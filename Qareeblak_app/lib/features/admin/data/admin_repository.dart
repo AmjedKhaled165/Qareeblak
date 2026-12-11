@@ -4,6 +4,8 @@ import '../../../core/network/api_endpoints.dart';
 import '../../../core/network/api_exceptions.dart';
 import '../../../core/network/dio_client.dart';
 import '../../../core/network/error_mapper.dart';
+import '../../../core/storage/secure_storage_service.dart';
+import '../../auth/data/auth_repository.dart';
 import '../domain/admin_models.dart';
 
 /// Result returned by [AdminRepository.verifyAdminLogin].
@@ -24,9 +26,10 @@ class AdminLoginCheckResult {
 /// Comprehensive repository for all Super Admin, Join Requests, Finance,
 /// Audit Log, Wheel Admin, Catalog, and WhatsApp endpoints (Phase 6A + 6B).
 class AdminRepository {
-  AdminRepository(this._dio);
+  AdminRepository(this._dio, [this._storage]);
 
   final DioClient _dio;
+  final SecureStorageService? _storage;
 
   // ---------------------------------------------------------------------------
   // SECURITY GATE & SESSION VERIFICATION
@@ -47,17 +50,33 @@ class AdminRepository {
         },
       );
       final body = res.data ?? const <String, dynamic>{};
-      final rawUser = body['user'];
-      final token = (body['accessToken'] ?? body['token'])?.toString();
+      final userMap = AuthRepository.unwrapUserPayload(body);
 
-      if (rawUser is! Map) {
+      final refreshToken = (body['refreshToken'] ??
+              (body['data'] is Map ? (body['data'] as Map)['refreshToken'] : null))
+          ?.toString();
+      if (_storage != null && refreshToken != null && refreshToken.isNotEmpty) {
+        await _storage.saveRefreshToken(refreshToken);
+      }
+
+      var token = (body['accessToken'] ??
+              body['token'] ??
+              (body['data'] is Map
+                  ? ((body['data'] as Map)['accessToken'] ??
+                      (body['data'] as Map)['token'])
+                  : null))
+          ?.toString();
+      if ((token == null || token.isEmpty) && _storage != null) {
+        token = await _storage.getQareeblakToken();
+      }
+
+      if (userMap == null) {
         return AdminLoginCheckResult(
           ok: false,
           errorMessage: body['error']?.toString() ?? 'بيانات الدخول غير صحيحة.',
         );
       }
 
-      final userMap = Map<String, dynamic>.from(rawUser);
       final rawType = (userMap['user_type'] ?? userMap['type'] ?? '')
           .toString()
           .trim()
@@ -90,11 +109,9 @@ class AdminRepository {
   Future<bool> verifyCurrentAdminSession() async {
     try {
       final res = await _dio.request<Map<String, dynamic>>(ApiEndpoints.me);
-      final body = res.data;
-      if (body == null) return false;
-      final dynamic rawUser = body['user'] is Map ? body['user'] : body;
-      if (rawUser is! Map) return false;
-      final role = (rawUser['user_type'] ?? rawUser['type'] ?? '')
+      final userMap = AuthRepository.unwrapUserPayload(res.data);
+      if (userMap == null) return false;
+      final role = (userMap['user_type'] ?? userMap['type'] ?? '')
           .toString()
           .trim()
           .toLowerCase();
@@ -619,6 +636,90 @@ class AdminRepository {
     );
   }
 
+  Future<Map<String, dynamic>> sendWhatsAppText({
+    required String phone,
+    required String text,
+  }) async {
+    final res = await _dio.request<Map<String, dynamic>>(
+      ApiEndpoints.whatsappSendText,
+      method: 'POST',
+      data: {'phone': phone.trim(), 'text': text.trim()},
+    );
+    return res.data ?? const <String, dynamic>{};
+  }
+
+  Future<Map<String, dynamic>> sendWhatsAppMedia({
+    required String phone,
+    required String mediatype,
+    required String media,
+    String? caption,
+    String? fileName,
+    String? mimetype,
+  }) async {
+    final res = await _dio.request<Map<String, dynamic>>(
+      ApiEndpoints.whatsappSendMedia,
+      method: 'POST',
+      data: {
+        'phone': phone.trim(),
+        'mediatype': mediatype.trim(),
+        'media': media.trim(),
+        if (caption != null && caption.trim().isNotEmpty)
+          'caption': caption.trim(),
+        if (fileName != null && fileName.trim().isNotEmpty)
+          'fileName': fileName.trim(),
+        if (mimetype != null && mimetype.trim().isNotEmpty)
+          'mimetype': mimetype.trim(),
+      },
+    );
+    return res.data ?? const <String, dynamic>{};
+  }
+
+  Future<Map<String, dynamic>> sendWhatsAppAudio({
+    required String phone,
+    required String audio,
+  }) async {
+    final res = await _dio.request<Map<String, dynamic>>(
+      ApiEndpoints.whatsappSendAudio,
+      method: 'POST',
+      data: {'phone': phone.trim(), 'audio': audio.trim()},
+    );
+    return res.data ?? const <String, dynamic>{};
+  }
+
+  Future<Map<String, dynamic>> sendWhatsAppLocation({
+    required String phone,
+    required double latitude,
+    required double longitude,
+    String? name,
+    String? address,
+  }) async {
+    final res = await _dio.request<Map<String, dynamic>>(
+      ApiEndpoints.whatsappSendLocation,
+      method: 'POST',
+      data: {
+        'phone': phone.trim(),
+        'latitude': latitude,
+        'longitude': longitude,
+        if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+        if (address != null && address.trim().isNotEmpty)
+          'address': address.trim(),
+      },
+    );
+    return res.data ?? const <String, dynamic>{};
+  }
+
+  Future<Map<String, dynamic>> fetchWhatsAppMedia({
+    required Map<String, dynamic> messageKey,
+    bool convertToMp4 = false,
+  }) async {
+    final res = await _dio.request<Map<String, dynamic>>(
+      ApiEndpoints.whatsappFetchMedia,
+      method: 'POST',
+      data: {'messageKey': messageKey, 'convertToMp4': convertToMp4},
+    );
+    return res.data ?? const <String, dynamic>{};
+  }
+
   Future<List<Map<String, dynamic>>> getCatalogCategories() async {
     try {
       final res = await _dio.request<dynamic>(ApiEndpoints.adminCatalogCategories);
@@ -740,5 +841,8 @@ class AdminRepository {
 }
 
 final adminRepositoryProvider = Provider<AdminRepository>((ref) {
-  return AdminRepository(ref.watch(dioClientProvider));
+  return AdminRepository(
+    ref.watch(dioClientProvider),
+    ref.watch(secureStorageProvider),
+  );
 });
