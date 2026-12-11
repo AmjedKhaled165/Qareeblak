@@ -45,6 +45,7 @@ server/uploads/
 
 # Temp files & OS artifacts
 tmpclaude-*
+security-audit-tmp/
 desktop.ini
 Thumbs.db
 

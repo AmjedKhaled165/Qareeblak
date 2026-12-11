@@ -2,11 +2,17 @@
  * Missing Tables Migration for Neon.tech
  * Creates tables not present in schema.sql or halan-schema.sql
  */
+const path = require('path');
 const { Pool } = require('pg');
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
+
+if (!process.env.DATABASE_URL) {
+    throw new Error('DATABASE_URL environment variable is required');
+}
 
 const pool = new Pool({
-    connectionString: 'postgresql://qareeblak_owner:npg_u24mYOGCwNjR@ep-purple-tooth-agcvtnrx.c-2.eu-central-1.aws.neon.tech/qareeblak?sslmode=require',
-    ssl: { rejectUnauthorized: false }
+    connectionString: process.env.DATABASE_URL,
+    ssl: process.env.DB_SSL === 'false' ? false : { rejectUnauthorized: true }
 });
 
 async function run() {

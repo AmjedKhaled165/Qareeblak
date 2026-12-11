@@ -1,0 +1,28 @@
+title = "Qareeblak Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Mock redacted header and auth unit test fixtures"
+paths = [
+    '''^server[/\\]tests[/\\]security-hardening\.test\.js$''',
+]
+
+[[allowlists]]
+description = "Mock test database fixture bcrypt hash"
+paths = [
+    '''^server[/\\]mock-db-data\.json$''',
+]
+
+[[allowlists]]
+description = "Public Firebase Android client configuration API key"
+paths = [
+    '''^Qareeblak_app[/\\]android[/\\]app[/\\]google-services\.json$''',
+]
+
+[[allowlists]]
+description = "PEM header normalization string literal in Firebase Admin loader"
+paths = [
+    '''^server[/\\]utils[/\\]firebase\.js$''',
+]
