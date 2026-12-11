@@ -366,3 +366,35 @@ test('Zod validation schemas enforce strict contracts while preserving Web/Flutt
     assert.equal(parsedUpdate.courier_id, 42);
     assert.equal(parsedUpdate.delivery_fee, 25);
 });
+
+// =====================================================================
+// 8. Database SSL Selection (Coolify Internal vs. Neon Standby)
+// =====================================================================
+test('resolveDbSslConfig supports internal Coolify Postgres with DB_SSL=false while enforcing strict SSL on Neon', () => {
+    const internalUrl = 'postgresql://qareeblak:pass@postgres:5432/qareeblak';
+    const neonUrl = 'postgresql://neondb_owner:pass@ep-winter-king.neon.tech/neondb';
+
+    // Internal Docker/Coolify Postgres with DB_SSL=false in production -> plain TCP (false)
+    assert.equal(
+        db.resolveDbSslConfig(internalUrl, { NODE_ENV: 'production', DB_SSL: 'false' }),
+        false
+    );
+
+    // Production without DB_SSL=false -> SSL enabled
+    assert.deepEqual(
+        db.resolveDbSslConfig(internalUrl, { NODE_ENV: 'production' }),
+        { rejectUnauthorized: false, ca: undefined }
+    );
+
+    // Failover back to Neon with DB_SSL=false -> strict SSL still automatically enforced
+    assert.deepEqual(
+        db.resolveDbSslConfig(neonUrl, { NODE_ENV: 'production', DB_SSL: 'false' }),
+        { rejectUnauthorized: true, ca: undefined }
+    );
+
+    // Explicit sslmode=require in URL -> SSL enabled even in dev with DB_SSL=false
+    assert.deepEqual(
+        db.resolveDbSslConfig(`${internalUrl}?sslmode=require`, { NODE_ENV: 'development', DB_SSL: 'false' }),
+        { rejectUnauthorized: false, ca: undefined }
+    );
+});

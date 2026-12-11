@@ -18,19 +18,38 @@ if (process.env.DATABASE_URL) {
 
 const databaseUrl = process.env.DATABASE_URL;
 
-// Detect environments that require TLS for DB traffic.
+// Detect environments that require TLS for DB traffic while permitting plain TCP
+// on internal Coolify Docker Postgres when DB_SSL=false.
+function resolveDbSslConfig(url, env = process.env) {
+    const rawUrl = String(url || '');
+    const isProd = env.NODE_ENV === 'production';
+    const dbSslFlag = String(env.DB_SSL || '').trim().toLowerCase();
+    const forceSslFromEnv = ['true', '1', 'yes'].includes(dbSslFlag);
+    const disableSslFromEnv = ['false', '0', 'no'].includes(dbSslFlag);
+    const hasSslModeRequire = /sslmode=require/i.test(rawUrl);
+    const isManagedCloudDb =
+        rawUrl.includes('neon.tech') ||
+        rawUrl.includes('supabase') ||
+        rawUrl.includes('postgres.database.azure.com') ||
+        rawUrl.includes('aivencloud.com') ||
+        rawUrl.includes('rds.amazonaws.com');
+
+    const shouldUseSsl =
+        hasSslModeRequire ||
+        isManagedCloudDb ||
+        forceSslFromEnv ||
+        (isProd && !disableSslFromEnv);
+
+    if (!shouldUseSsl) return false;
+    return {
+        rejectUnauthorized: env.DB_SSL_STRICT === 'true' || isManagedCloudDb,
+        ca: env.DB_CA_CERT || undefined,
+    };
+}
+
 const isProduction = process.env.NODE_ENV === 'production';
 const allowDegradedStartup = process.env.ALLOW_DB_DEGRADED_STARTUP === 'true';
-const dbSslFlag = String(process.env.DB_SSL || '').toLowerCase();
-const forceSslFromEnv = dbSslFlag === 'true' || dbSslFlag === '1' || dbSslFlag === 'yes';
-const hasSslModeRequire = /sslmode=require/i.test(databaseUrl);
-const isManagedCloudDb =
-    databaseUrl.includes('neon.tech') ||
-    databaseUrl.includes('supabase') ||
-    databaseUrl.includes('postgres.database.azure.com') ||
-    databaseUrl.includes('aivencloud.com') ||
-    databaseUrl.includes('rds.amazonaws.com');
-const shouldUseSsl = isProduction || forceSslFromEnv || hasSslModeRequire || isManagedCloudDb;
+const sslConfig = resolveDbSslConfig(databaseUrl, process.env);
 
 // Safety mechanism for multi-core scaling (PM2 Cluster)
 const totalCpus = os.cpus().length || 4;
@@ -62,11 +81,10 @@ const pool = new Pool({
     statement_timeout: DB_STATEMENT_TIMEOUT_MS,
     idle_in_transaction_session_timeout: DB_IDLE_IN_TX_TIMEOUT_MS,
     maxUses: 7500, // Close idle connections after usage to prevent memory leaks
-    ssl: shouldUseSsl ? {
-        rejectUnauthorized: process.env.DB_SSL_STRICT === 'true' || isManagedCloudDb,
-        ca: process.env.DB_CA_CERT || undefined
-    } : false
+    ssl: sslConfig
 });
+
+pool.resolveDbSslConfig = resolveDbSslConfig;
 
 // 📊 [Big Tech Tier] Database Instrumentation
 const originalQuery = pool.query;

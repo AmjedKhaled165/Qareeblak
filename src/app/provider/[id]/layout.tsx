@@ -5,7 +5,8 @@ import React from 'react';
 // It can fetch data directly from the DB or API for SEO before the client page loads
 
 async function getProviderMinimal(id: string) {
-    const API_URL = process.env.INTERNAL_API_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api';
+    const rawBase = (process.env.INTERNAL_API_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
+    const API_URL = rawBase.endsWith('/api') ? rawBase : `${rawBase}/api`;
     try {
         const res = await fetch(`${API_URL}/providers/${id}`, { next: { revalidate: 3600 } });
         if (!res.ok) return null;
